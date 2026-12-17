@@ -1,0 +1,44 @@
+*{box-sizing:border-box}
+html{background:#fafbf7;color:#1b362e;font:16px/1.85 system-ui,"Noto Sans CJK SC",sans-serif;scroll-padding-top:84px}
+body{margin:0}
+a{color:#17654f;text-underline-offset:4px;overflow-wrap:anywhere}
+header,footer{display:flex;gap:24px;align-items:center}
+header{position:sticky;top:0;z-index:2;background:#fafbf7;border-bottom:1px solid #dce6dd;padding:12px max(5vw,16px)}
+header a:first-child{font:bold 22px Georgia;color:#163f35}
+header a:last-child,footer a:last-child{margin-left:auto;font-size:.9rem}
+header a,nav a,.card{text-decoration:none}
+section,main{margin:clamp(28px,6vw,74px) auto 96px;padding:0 20px;max-width:860px}
+main{display:grid;max-width:1190px;grid-template-columns:260px minmax(0,790px);gap:clamp(32px,6vw,90px)}
+aside{position:sticky;top:86px;align-self:start;max-height:calc(100vh - 108px);overflow:auto}
+summary,small{font-size:.88rem;letter-spacing:.06em;color:#945024;font-weight:650}
+summary{cursor:pointer}
+nav a{display:block;padding:10px 8px 10px 0;font-size:.925rem;line-height:1.6;border-bottom:1px solid #e3e9de}
+nav a:hover{color:#9c4912}
+article{min-width:0;overflow-wrap:anywhere;font-size:1.06rem}
+h1,h2,h3{line-height:1.5;color:#103f35}
+h1{font-size:1.62rem;margin:2em 0 1em}
+article>h1:first-of-type,section>h1{font:700 clamp(1.8rem,4vw,2.65rem)/1.35 Georgia,"Noto Serif CJK SC",serif;margin:12px 0}
+section>p,.lead{font-size:1.12rem;color:#49665a;margin-bottom:36px}
+h2{font-size:1.28rem;margin-top:2em}
+.card{display:block;background:white;border:1px solid #d9e4da;border-radius:14px;padding:clamp(20px,4vw,34px);margin:18px 0;transition:border-color .15s}
+.card:hover{border-color:#287e5a}
+.card h2{margin:8px 0;font-size:1.45rem}
+.card p{color:#455d56;margin:0}
+hr,footer{border:0;border-top:1px solid #dae1d9;margin:42px 0}
+footer{padding-top:24px}
+blockquote{margin:24px 0;border-left:4px solid #bf8147;padding:1px 20px;background:#fbf1e2}
+pre,.wide,figure,math[display=block]{overflow-x:auto;max-width:100%;margin:22px 0}
+pre{background:#143a32;color:#edf6e9;padding:18px;border-radius:10px;font-size:.92rem;line-height:1.65}
+table{border-collapse:collapse;min-width:100%;font-size:.94rem;background:#fff}
+td,th{min-width:7em;padding:10px;border:1px solid #dee6dc;text-align:left}
+th{background:#e6f1e9}
+td p,th p{margin:0}
+math[display=block]{display:block;text-align:center;padding:16px;background:#f0f4ef;border-radius:8px}
+figure svg{display:block;margin:auto}
+@media(max-width:899px){
+  main{display:block}
+  aside{position:static;margin-bottom:28px}
+  header{gap:14px}
+  article{font-size:1rem}
+  h1{font-size:1.38rem}
+}

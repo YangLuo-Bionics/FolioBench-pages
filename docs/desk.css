@@ -56,3 +56,8 @@
   .work { grid-template-columns:32px minmax(0,1fr) }
   #spotlight a { font-size:.89rem }
 }
+@media(max-width:600px) {
+  .sidebar .nav-group { flex-wrap:wrap; gap:2px }
+  .sidebar .nav-item { padding-inline:4px; font-size:.8rem }
+  .sidebar .nav-count { display:none }
+}

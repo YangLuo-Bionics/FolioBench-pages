@@ -1,0 +1,3499 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>解析 MuJoCo 求解器振荡问题 · FolioBench</title><link rel="stylesheet" href="essence.css"></head>
+<body><header id="top"><a href="../index.html">FolioBench</a><a href="index.html">本质</a><a href="../index.html">返回文献库</a></header><main><aside><details open><summary>本文目录 · 20 节</summary><nav><a href="#s1">一、先搞明白 MuJoCo 到底在算什么</a><a href="#s2">二、什么是雅可比矩阵 Jacobian</a><a href="#s3">三、第一个问题的基础——物体接触时到底发生了什么</a><a href="#s4">四、MuJoCo 如何让接触物体恢复正常位置</a><a href="#s5">五、终于讲到正则化矩阵 R</a><a href="#s6">六、MuJoCo 中 solimp、solref 和 R 的关系</a><a href="#s7">七、第一个问题——为什么静摩擦会失效</a><a href="#s8">八、实际仿真验证第一个问题</a><a href="#s9">九、第二个问题——PD 控制、限幅、雅可比为零后振荡</a><a href="#s10">十、为什么限幅之后雅可比会变成零</a><a href="#s11">十一、显式积分和隐式积分到底有什么区别</a><a href="#s12">十二、完整复现你说的两端振荡</a><a href="#s13">十三、实际 MuJoCo 运行结果</a><a href="#s14">十四、为什么不同 MuJoCo 版本表现还不一样</a><a href="#s15">十五、为什么大 timestep 特别容易触发这个问题</a><a href="#s16">十六、这两个问题本质上有什么共同点</a><a href="#s17">十七、工程上怎么解决这两个问题</a><a href="#s18">十八、以后遇到机器人抖动，应该如何定位</a><a href="#s19">十九、复现实验与验证范围</a><a href="#s20">二十、最后，记住这四个公式就够了</a></nav></details></aside><article><small>物理仿真　/　本质</small><h1>解析 MuJoCo 求解器振荡问题</h1><p class="lead">从力、速度与雅可比矩阵讲起，分别追踪接触正则化引起的慢滑，以及大步长下执行器限幅引起的振荡。</p><p>我查了 MuJoCo 的官方数学文档、C 语言求解器源码，还专门搭了两个最小物理实验，在 <strong>MuJoCo 3.3.7 和 4.2.0</strong> 上分别进行了验证。</p>
+<p>你说的两个问题都很有价值，尤其是第二个问题，我在实际仿真中复现了你描述的两端振荡，而且发现不同版本的 MuJoCo 对它的处理确实存在差异。</p>
+<p>先简单概括一下。</p>
+<div class="wide"><table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th></th>
+<th>问题一</th>
+<th>问题二</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>现象</td>
+<td>本应静止的物体发生滑动，静动切换可能出现抖动</td>
+<td>控制力在最大值和最小值之间反复振荡</td>
+</tr>
+<tr>
+<td>核心数学概念</td>
+<td>约束正则化矩阵 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>R</mi><annotation encoding="application/x-tex">R</annotation></semantics></math></td>
+<td>力对速度的雅可比矩阵 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>D</mi><annotation encoding="application/x-tex">D</annotation></semantics></math></td>
+</tr>
+<tr>
+<td>根本原因</td>
+<td>软约束允许存在一定约束误差</td>
+<td>力限幅后局部导数为零，积分器失去隐式阻尼作用</td>
+</tr>
+<tr>
+<td>主要涉及</td>
+<td>接触求解器、摩擦模型</td>
+<td>执行器、数值积分器</td>
+</tr>
+<tr>
+<td>典型场景</td>
+<td>夹爪抓取后物体缓慢下滑、机器人脚底打滑</td>
+<td>高增益关节控制、机械臂抖动、关节力矩震荡</td>
+</tr>
+<tr>
+<td>时间步长影响</td>
+<td>会影响表现，但减小步长未必消除慢滑</td>
+<td>通常非常显著</td>
+</tr>
+</tbody>
+</table></div>
+<p>其中，第一个问题需要稍微区分一下。<strong>正则化导致的静摩擦慢滑可以直接从公式推导并复现，但静动切换时的所有不稳定现象不能都归因于 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>R</mi><annotation encoding="application/x-tex">R</annotation></semantics></math>。</strong></p>
+<p>下面我假设你没有学过动力学、数值优化、微积分以及机器人控制，从最基础的概念开始讲。</p>
+<hr />
+<h1 id="s1">一、先搞明白 MuJoCo 到底在算什么</h1>
+<p>假设我们在 MuJoCo 中放了一个机器人，机器人正在用夹爪抓瓶子。</p>
+<p>每隔一小段时间，MuJoCo 都需要回答一个问题。</p>
+<p><strong>已知机器人现在的位置、速度、电机输出以及周围环境，下一时刻机器人会在哪里？</strong></p>
+<p>整个过程可以简化成下面这样。</p>
+<figure class="flow">
+<svg width="351pt" height="436pt" viewBox="0.00 0.00 350.50 436.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g class="graph" transform="scale(1 1) rotate(0) translate(4 432)">
+<title>
+G
+</title>
+<g class="node">
+<title>
+A
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M285.5,-428C285.5,-428 182.5,-428 182.5,-428 176.5,-428 170.5,-422 170.5,-416 170.5,-416 170.5,-404 170.5,-404 170.5,-398 176.5,-392 182.5,-392 182.5,-392 285.5,-392 285.5,-392 291.5,-392 297.5,-398 297.5,-404 297.5,-404 297.5,-416 297.5,-416 297.5,-422 291.5,-428 285.5,-428"/> <text text-anchor="middle" x="234" y="-413.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">当前状态</text> <text text-anchor="middle" x="234" y="-399.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">关节位置 q、速度 v</text> </g> <g class="node">
+<title>
+B
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M127.5,-372C127.5,-372 20.5,-372 20.5,-372 14.5,-372 8.5,-366 8.5,-360 8.5,-360 8.5,-348 8.5,-348 8.5,-342 14.5,-336 20.5,-336 20.5,-336 127.5,-336 127.5,-336 133.5,-336 139.5,-342 139.5,-348 139.5,-348 139.5,-360 139.5,-360 139.5,-366 133.5,-372 127.5,-372"/> <text text-anchor="middle" x="74" y="-350.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">计算机器人几何关系</text> </g> <g class="edge">
+<title>
+A-&gt;B
+</title>
+<path fill="none" stroke="#478575" d="M183.38,-391.91C166.81,-386.32 148.28,-380.07 131.26,-374.33"/> <polygon fill="#478575" stroke="#478575" points="131.99,-371.98 124.57,-372.07 130.42,-376.63 131.99,-371.98"/> </g> <g class="node">
+<title>
+E
+</title>
+<path fill="#fbe6cd" stroke="#84ac9e" d="M304,-372C304,-372 164,-372 164,-372 158,-372 152,-366 152,-360 152,-360 152,-348 152,-348 152,-342 158,-336 164,-336 164,-336 304,-336 304,-336 310,-336 316,-342 316,-348 316,-348 316,-360 316,-360 316,-366 310,-372 304,-372"/> <text text-anchor="middle" x="234" y="-357.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">执行器计算</text> <text text-anchor="middle" x="234" y="-343.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">PD 控制、电机力矩、限幅</text> </g> <g class="edge">
+<title>
+A-&gt;E
+</title>
+<path fill="none" stroke="#478575" d="M234,-391.91C234,-387.88 234,-383.49 234,-379.21"/> <polygon fill="#478575" stroke="#478575" points="236.45,-379.16 234,-372.16 231.55,-379.16 236.45,-379.16"/> </g> <g class="node">
+<title>
+C
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M101,-316C101,-316 19,-316 19,-316 13,-316 7,-310 7,-304 7,-304 7,-292 7,-292 7,-286 13,-280 19,-280 19,-280 101,-280 101,-280 107,-280 113,-286 113,-292 113,-292 113,-304 113,-304 113,-310 107,-316 101,-316"/> <text text-anchor="middle" x="60" y="-301.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">碰撞检测</text> <text text-anchor="middle" x="60" y="-287.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">哪些物体接触了</text> </g> <g class="edge">
+<title>
+B-&gt;C
+</title>
+<path fill="none" stroke="#478575" d="M69.57,-335.91C68.52,-331.88 67.39,-327.49 66.28,-323.21"/> <polygon fill="#478575" stroke="#478575" points="68.58,-322.32 64.45,-316.16 63.83,-323.55 68.58,-322.32"/> </g> <g class="node">
+<title>
+D
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M232.5,-316C232.5,-316 137.5,-316 137.5,-316 131.5,-316 125.5,-310 125.5,-304 125.5,-304 125.5,-292 125.5,-292 125.5,-286 131.5,-280 137.5,-280 137.5,-280 232.5,-280 232.5,-280 238.5,-280 244.5,-286 244.5,-292 244.5,-292 244.5,-304 244.5,-304 244.5,-310 238.5,-316 232.5,-316"/> <text text-anchor="middle" x="185" y="-294.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">计算惯性、重力等</text> </g> <g class="edge">
+<title>
+B-&gt;D
+</title>
+<path fill="none" stroke="#478575" d="M109.12,-335.91C119.95,-330.64 131.99,-324.79 143.22,-319.33"/> <polygon fill="#478575" stroke="#478575" points="144.5,-321.43 149.73,-316.16 142.36,-317.02 144.5,-321.43"/> </g> <g class="node">
+<title>
+F
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M132,-260C132,-260 12,-260 12,-260 6,-260 0,-254 0,-248 0,-248 0,-236 0,-236 0,-230 6,-224 12,-224 12,-224 132,-224 132,-224 138,-224 144,-230 144,-236 144,-236 144,-248 144,-248 144,-254 138,-260 132,-260"/> <text text-anchor="middle" x="72" y="-245.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">构造约束</text> <text text-anchor="middle" x="72" y="-231.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">接触、摩擦、关节限位</text> </g> <g class="edge">
+<title>
+C-&gt;F
+</title>
+<path fill="none" stroke="#478575" d="M63.8,-279.91C64.69,-275.88 65.67,-271.49 66.62,-267.21"/> <polygon fill="#478575" stroke="#478575" points="69.06,-267.52 68.19,-260.16 64.28,-266.46 69.06,-267.52"/> </g> <g class="node">
+<title>
+G
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M286.5,-260C286.5,-260 191.5,-260 191.5,-260 185.5,-260 179.5,-254 179.5,-248 179.5,-248 179.5,-236 179.5,-236 179.5,-230 185.5,-224 191.5,-224 191.5,-224 286.5,-224 286.5,-224 292.5,-224 298.5,-230 298.5,-236 298.5,-236 298.5,-248 298.5,-248 298.5,-254 292.5,-260 286.5,-260"/> <text text-anchor="middle" x="239" y="-238.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">计算无约束加速度</text> </g> <g class="edge">
+<title>
+D-&gt;G
+</title>
+<path fill="none" stroke="#478575" d="M202.09,-279.91C206.72,-275.28 211.8,-270.2 216.67,-265.33"/> <polygon fill="#478575" stroke="#478575" points="218.62,-266.84 221.84,-260.16 215.16,-263.38 218.62,-266.84"/> </g> <g class="edge">
+<title>
+E-&gt;G
+</title>
+<path fill="none" stroke="#478575" d="M243.74,-335.85C246.68,-329.78 249.52,-322.77 251,-316 254.42,-300.37 253.5,-295.8 251,-280 250.32,-275.73 249.24,-271.28 247.98,-267"/> <polygon fill="#478575" stroke="#478575" points="250.22,-265.97 245.76,-260.04 245.56,-267.46 250.22,-265.97"/> </g> <g class="node">
+<title>
+H
+</title>
+<path fill="#fbe6cd" stroke="#84ac9e" d="M292.5,-204C292.5,-204 185.5,-204 185.5,-204 179.5,-204 173.5,-198 173.5,-192 173.5,-192 173.5,-180 173.5,-180 173.5,-174 179.5,-168 185.5,-168 185.5,-168 292.5,-168 292.5,-168 298.5,-168 304.5,-174 304.5,-180 304.5,-180 304.5,-192 304.5,-192 304.5,-198 298.5,-204 292.5,-204"/> <text text-anchor="middle" x="239" y="-189.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">约束求解器</text> <text text-anchor="middle" x="239" y="-175.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">计算接触力和摩擦力</text> </g> <g class="edge">
+<title>
+F-&gt;H
+</title>
+<path fill="none" stroke="#478575" d="M124.84,-223.91C142.13,-218.32 161.47,-212.07 179.23,-206.33"/> <polygon fill="#478575" stroke="#478575" points="180.31,-208.55 186.22,-204.07 178.8,-203.89 180.31,-208.55"/> </g> <g class="edge">
+<title>
+G-&gt;H
+</title>
+<path fill="none" stroke="#478575" d="M239,-223.91C239,-219.88 239,-215.49 239,-211.21"/> <polygon fill="#478575" stroke="#478575" points="241.45,-211.16 239,-204.16 236.55,-211.16 241.45,-211.16"/> </g> <g class="node">
+<title>
+I
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M295,-148C295,-148 213,-148 213,-148 207,-148 201,-142 201,-136 201,-136 201,-124 201,-124 201,-118 207,-112 213,-112 213,-112 295,-112 295,-112 301,-112 307,-118 307,-124 307,-124 307,-136 307,-136 307,-142 301,-148 295,-148"/> <text text-anchor="middle" x="254" y="-126.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">得到实际加速度</text> </g> <g class="edge">
+<title>
+H-&gt;I
+</title>
+<path fill="none" stroke="#478575" d="M243.75,-167.91C244.87,-163.88 246.08,-159.49 247.28,-155.21"/> <polygon fill="#478575" stroke="#478575" points="249.72,-155.56 249.23,-148.16 245,-154.25 249.72,-155.56"/> </g> <g class="node">
+<title>
+J
+</title>
+<path fill="#fbe6cd" stroke="#84ac9e" d="M301,-92C301,-92 219,-92 219,-92 213,-92 207,-86 207,-80 207,-80 207,-68 207,-68 207,-62 213,-56 219,-56 219,-56 301,-56 301,-56 307,-56 313,-62 313,-68 313,-68 313,-80 313,-80 313,-86 307,-92 301,-92"/> <text text-anchor="middle" x="260" y="-77.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">数值积分器</text> <text text-anchor="middle" x="260" y="-63.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">更新速度和位置</text> </g> <g class="edge">
+<title>
+I-&gt;J
+</title>
+<path fill="none" stroke="#478575" d="M255.9,-111.91C256.35,-107.88 256.83,-103.49 257.31,-99.21"/> <polygon fill="#478575" stroke="#478575" points="259.76,-99.39 258.09,-92.16 254.89,-98.85 259.76,-99.39"/> </g> <g class="node">
+<title>
+K
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M330.5,-36C330.5,-36 261.5,-36 261.5,-36 255.5,-36 249.5,-30 249.5,-24 249.5,-24 249.5,-12 249.5,-12 249.5,-6 255.5,0 261.5,0 261.5,0 330.5,0 330.5,0 336.5,0 342.5,-6 342.5,-12 342.5,-12 342.5,-24 342.5,-24 342.5,-30 336.5,-36 330.5,-36"/> <text text-anchor="middle" x="296" y="-14.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">下一时刻状态</text> </g> <g class="edge">
+<title>
+J-&gt;K
+</title>
+<path fill="none" stroke="#478575" d="M271.39,-55.91C274.28,-51.58 277.43,-46.85 280.49,-42.27"/> <polygon fill="#478575" stroke="#478575" points="282.72,-43.34 284.56,-36.16 278.64,-40.63 282.72,-43.34"/> </g> <g class="edge">
+<title>
+K-&gt;A
+</title>
+<path fill="none" stroke="#478575" d="M308.28,-36.04C312.19,-42.1 316.21,-49.13 319,-56 331.5,-86.77 335,-95.79 335,-129 335,-299 335,-299 335,-299 335,-331.95 342.58,-346.26 322,-372 316.74,-378.57 310.11,-383.99 302.85,-388.46"/> <polygon fill="#478575" stroke="#478575" points="301.51,-386.41 296.63,-392 303.92,-390.67 301.51,-386.41"/> </g> </g>
+</svg>
+</figure>
+<p>你说的两个问题分别主要发生在：</p>
+<ul>
+<li><strong>红色部分</strong>，接触和摩擦约束求解。</li>
+<li><strong>黄色部分</strong>，执行器限幅与时间积分。</li>
+</ul>
+<p>这两个部分都会影响机器人稳定性，但数学原理不同。</p>
+<h2 id="什么是位置速度加速度">1.1 什么是位置、速度、加速度</h2>
+<p>假设一个小车沿直线运动。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th>物理量</th>
+<th>符号</th>
+<th>含义</th>
+<th>单位</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>位置</td>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>x</mi><annotation encoding="application/x-tex">x</annotation></semantics></math></td>
+<td>小车在哪里</td>
+<td>m</td>
+</tr>
+<tr>
+<td>速度</td>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>v</mi><annotation encoding="application/x-tex">v</annotation></semantics></math></td>
+<td>位置变化有多快</td>
+<td>m/s</td>
+</tr>
+<tr>
+<td>加速度</td>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>a</mi><annotation encoding="application/x-tex">a</annotation></semantics></math></td>
+<td>速度变化有多快</td>
+<td>m/s²</td>
+</tr>
+<tr>
+<td>力</td>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>F</mi><annotation encoding="application/x-tex">F</annotation></semantics></math></td>
+<td>推动小车的作用</td>
+<td>N</td>
+</tr>
+<tr>
+<td>质量</td>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>m</mi><annotation encoding="application/x-tex">m</annotation></semantics></math></td>
+<td>改变运动状态有多困难</td>
+<td>kg</td>
+</tr>
+<tr>
+<td>时间步长</td>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>h</mi><annotation encoding="application/x-tex">h</annotation></semantics></math></td>
+<td>每次仿真推进多久</td>
+<td>s</td>
+</tr>
+</tbody>
+</table></div>
+<p>最基本的牛顿第二定律为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>F</mi><mo>=</mo><mi>m</mi><mi>a</mi></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{F=ma}
+</annotation></semantics></math></p>
+<p>因此</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>=</mo><mfrac><mi>F</mi><mi>m</mi></mfrac></mrow><annotation encoding="application/x-tex">
+a=\frac{F}{m}
+</annotation></semantics></math></p>
+<p>例如，一个质量为 1 kg 的物体受到 10 N 的力，那么它的加速度就是</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>=</mo><mfrac><mn>10</mn><mn>1</mn></mfrac><mo>=</mo><mn>10</mn><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">m</mi><mi mathvariant="normal">/</mi><msup><mi mathvariant="normal">s</mi><mn mathvariant="normal">2</mn></msup></mrow></mrow><annotation encoding="application/x-tex">
+a=\frac{10}{1}=10\ \mathrm{m/s^2}
+</annotation></semantics></math></p>
+<p>假设每次仿真推进 0.01 秒，那么这一步速度变化量为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi mathvariant="normal">Δ</mi><mi>v</mi><mo>=</mo><mi>a</mi><mi>h</mi><mo>=</mo><mn>10</mn><mo>×</mo><mn>0.01</mn><mo>=</mo><mn>0.1</mn><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">m</mi><mi mathvariant="normal">/</mi><mi mathvariant="normal">s</mi></mrow></mrow><annotation encoding="application/x-tex">
+\Delta v=a h=10\times0.01=0.1\ \mathrm{m/s}
+</annotation></semantics></math></p>
+<p>因此，我们可以通过下面两个公式模拟运动。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>=</mo><msub><mi>v</mi><mi>t</mi></msub><mo>+</mo><mi>h</mi><msub><mi>a</mi><mi>t</mi></msub></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{v_{t+1}=v_t+h a_t}
+</annotation></semantics></math></p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msub><mi>x</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>=</mo><msub><mi>x</mi><mi>t</mi></msub><mo>+</mo><mi>h</mi><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{x_{t+1}=x_t+h v_{t+1}}
+</annotation></semantics></math></p>
+<p>这就是一种常用的数值积分方法，叫作<strong>半隐式欧拉积分（Semi-implicit Euler）</strong>。</p>
+<p>MuJoCo 中的 Euler 积分器以这种方式更新位置和速度，同时对某些阻尼项进行额外的隐式处理。</p>
+<p>后面第二个问题的根源，就和这里的 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>h</mi><annotation encoding="application/x-tex">h</annotation></semantics></math> 密切相关。</p>
+<hr />
+<h2 id="为什么机器人不能直接用-fma">1.2 为什么机器人不能直接用 F=ma</h2>
+<p>因为机器人有很多关节。</p>
+<p>比如机械臂有 7 个关节，第一个关节运动时，后面的连杆也会跟着运动。</p>
+<p>这意味着：</p>
+<ul>
+<li>第一个关节的力矩可能影响第二个关节。</li>
+<li>第二个关节的运动可能改变第一个关节的受力。</li>
+<li>机械臂伸直和折叠时，同一个电机力矩产生的加速度也不同。</li>
+</ul>
+<p>因此，我们需要把单个物体的公式扩展成矩阵形式。</p>
+<p>MuJoCo 的核心动力学公式是</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>M</mi><mo stretchy="false" form="prefix">(</mo><mi>q</mi><mo stretchy="false" form="postfix">)</mo><mover><mi>v</mi><mo accent="true">̇</mo></mover><mo>+</mo><mi>c</mi><mo stretchy="false" form="prefix">(</mo><mi>q</mi><mo>,</mo><mi>v</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mi>τ</mi><mo>+</mo><msup><mi>J</mi><mi>T</mi></msup><mi>f</mi></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+M(q)\dot v+c(q,v)=\tau+J^T f
+}
+</annotation></semantics></math></p>
+<p>这个公式非常重要。后面所有内容基本都围绕它展开。</p>
+<p>先不用害怕矩阵，可以把它理解成多个相互关联的 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>F</mi><mo>=</mo><mi>m</mi><mi>a</mi></mrow><annotation encoding="application/x-tex">F=ma</annotation></semantics></math>。</p>
+<div class="wide"><table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr>
+<th>符号</th>
+<th>名称</th>
+<th>通俗理解</th>
+<th>MuJoCo 数据</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>q</mi><annotation encoding="application/x-tex">q</annotation></semantics></math></td>
+<td>广义位置</td>
+<td>所有关节当前的位置、姿态</td>
+<td><code>qpos</code></td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>v</mi><annotation encoding="application/x-tex">v</annotation></semantics></math></td>
+<td>广义速度</td>
+<td>所有关节当前的速度</td>
+<td><code>qvel</code></td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mover><mi>v</mi><mo accent="true">̇</mo></mover><annotation encoding="application/x-tex">\dot v</annotation></semantics></math></td>
+<td>广义加速度</td>
+<td>所有关节速度的变化率</td>
+<td><code>qacc</code></td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>M</mi><annotation encoding="application/x-tex">M</annotation></semantics></math></td>
+<td>质量矩阵</td>
+<td>整个机器人运动起来有多困难</td>
+<td><code>qM</code>，压缩存储</td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>c</mi><annotation encoding="application/x-tex">c</annotation></semantics></math></td>
+<td>偏置力</td>
+<td>重力、科里奥利力、离心力等</td>
+<td><code>qfrc_bias</code></td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>τ</mi><annotation encoding="application/x-tex">\tau</annotation></semantics></math></td>
+<td>非约束广义力</td>
+<td>电机、外力、被动力等</td>
+<td>多项力合成</td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>J</mi><annotation encoding="application/x-tex">J</annotation></semantics></math></td>
+<td>约束雅可比矩阵</td>
+<td>关节运动如何影响接触点运动</td>
+<td><code>efc_J</code></td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>f</mi><annotation encoding="application/x-tex">f</annotation></semantics></math></td>
+<td>约束力</td>
+<td>地面支持力、摩擦力等</td>
+<td><code>efc_force</code></td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>J</mi><mi>T</mi></msup><mi>f</mi></mrow><annotation encoding="application/x-tex">J^T f</annotation></semantics></math></td>
+<td>约束产生的广义力</td>
+<td>接触力传递到各个关节的效果</td>
+<td><code>qfrc_constraint</code></td>
+</tr>
+</tbody>
+</table></div>
+<p>把它重新整理一下。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mover><mi>v</mi><mo accent="true">̇</mo></mover><mo>=</mo><msup><mi>M</mi><mrow><mi>−</mi><mn>1</mn></mrow></msup><mo stretchy="false" form="prefix">(</mo><mi>τ</mi><mo>−</mo><mi>c</mi><mo>+</mo><msup><mi>J</mi><mi>T</mi></msup><mi>f</mi><mo stretchy="false" form="postfix">)</mo></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+\dot v=M^{-1}(\tau-c+J^Tf)
+}
+</annotation></semantics></math></p>
+<p>其中 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>M</mi><mrow><mi>−</mi><mn>1</mn></mrow></msup><annotation encoding="application/x-tex">M^{-1}</annotation></semantics></math> 是质量矩阵的逆，在直觉上相当于之前公式中的除以质量。</p>
+<p>整个公式可以读成：</p>
+<blockquote>
+<p>机器人受到电机力、外力、重力和接触力的共同作用，由机器人自身的质量和惯性决定最终加速度。</p>
+</blockquote>
+<p>这里最困难的是什么？</p>
+<p><strong>接触力 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>f</mi><annotation encoding="application/x-tex">f</annotation></semantics></math> 并不知道是多少，需要求解器算出来。</strong></p>
+<p>例如瓶子放在桌面上，你知道重力是多少，但桌面应该提供多大的支持力、摩擦力，夹爪和瓶子之间应该产生多少接触力，需要根据当前运动状态共同求解。</p>
+<p>这就引出了第一个问题。</p>
+<p>官方资料：<a href="https://mujoco.readthedocs.io/en/stable/computation/">MuJoCo — Computation</a></p>
+<hr />
+<h1 id="s2">二、什么是雅可比矩阵 Jacobian</h1>
+<p>因为你提到的第二个问题涉及雅可比矩阵，我先把这个概念讲透。</p>
+<h2 id="什么是导数">2.1 什么是导数</h2>
+<p>假设有一个函数</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>y</mi><mo>=</mo><mn>3</mn><mi>x</mi></mrow><annotation encoding="application/x-tex">
+y=3x
+</annotation></semantics></math></p>
+<p>那么：</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th style="text-align: right;">x</th>
+<th style="text-align: right;">y</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">3</td>
+</tr>
+<tr>
+<td style="text-align: right;">2</td>
+<td style="text-align: right;">6</td>
+</tr>
+<tr>
+<td style="text-align: right;">3</td>
+<td style="text-align: right;">9</td>
+</tr>
+<tr>
+<td style="text-align: right;">4</td>
+<td style="text-align: right;">12</td>
+</tr>
+</tbody>
+</table></div>
+<p>当 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>x</mi><annotation encoding="application/x-tex">x</annotation></semantics></math> 增加 1 时，<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>y</mi><annotation encoding="application/x-tex">y</annotation></semantics></math> 增加 3。</p>
+<p>因此我们说，<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>y</mi><annotation encoding="application/x-tex">y</annotation></semantics></math> 对 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>x</mi><annotation encoding="application/x-tex">x</annotation></semantics></math> 的导数是 3。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mfrac><mrow><mi>d</mi><mi>y</mi></mrow><mrow><mi>d</mi><mi>x</mi></mrow></mfrac><mo>=</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">
+\frac{dy}{dx}=3
+</annotation></semantics></math></p>
+<p>导数可以理解为：</p>
+<p><strong>输入发生一点点变化时，输出会发生多大的变化。</strong></p>
+<p>再看另一个函数。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>y</mi><mo>=</mo><msup><mi>x</mi><mn>2</mn></msup></mrow><annotation encoding="application/x-tex">
+y=x^2
+</annotation></semantics></math></p>
+<p>随着 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>x</mi><annotation encoding="application/x-tex">x</annotation></semantics></math> 变化，函数的斜率也会变化。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mfrac><mrow><mi>d</mi><mi>y</mi></mrow><mrow><mi>d</mi><mi>x</mi></mrow></mfrac><mo>=</mo><mn>2</mn><mi>x</mi></mrow><annotation encoding="application/x-tex">
+\frac{dy}{dx}=2x
+</annotation></semantics></math></p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th style="text-align: right;">当前 x</th>
+<th style="text-align: right;">当前导数</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">-2</td>
+<td style="text-align: right;">-4</td>
+<td>x 略微增加，y 会减小</td>
+</tr>
+<tr>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+<td>x 略微变化，y 的一阶变化为零</td>
+</tr>
+<tr>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">2</td>
+<td>x 增加一点，y 增加约两倍</td>
+</tr>
+<tr>
+<td style="text-align: right;">5</td>
+<td style="text-align: right;">10</td>
+<td>x 增加一点，y 增加约十倍</td>
+</tr>
+</tbody>
+</table></div>
+<p>所以导数具有一个非常重要的作用：</p>
+<p><strong>它可以帮助我们根据当前状态，预测下一点点变化会产生什么影响。</strong></p>
+<p>后面的隐式积分器就依赖这种预测。</p>
+<hr />
+<h2 id="多个输入多个输出怎么办">2.2 多个输入、多个输出怎么办</h2>
+<p>假设一个两关节机械臂。</p>
+<p>两个关节角度为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>q</mi><mo>=</mo><mrow><mo stretchy="true" form="prefix">[</mo><mtable><mtr><mtd columnalign="center" style="text-align: center"><msub><mi>q</mi><mn>1</mn></msub></mtd></mtr><mtr><mtd columnalign="center" style="text-align: center"><msub><mi>q</mi><mn>2</mn></msub></mtd></mtr></mtable><mo stretchy="true" form="postfix">]</mo></mrow></mrow><annotation encoding="application/x-tex">
+q=
+\begin{bmatrix}
+q_1\\
+q_2
+\end{bmatrix}
+</annotation></semantics></math></p>
+<p>机械臂末端位置为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>p</mi><mo>=</mo><mrow><mo stretchy="true" form="prefix">[</mo><mtable><mtr><mtd columnalign="center" style="text-align: center"><mi>x</mi></mtd></mtr><mtr><mtd columnalign="center" style="text-align: center"><mi>y</mi></mtd></mtr></mtable><mo stretchy="true" form="postfix">]</mo></mrow></mrow><annotation encoding="application/x-tex">
+p=
+\begin{bmatrix}
+x\\
+y
+\end{bmatrix}
+</annotation></semantics></math></p>
+<p>现在我们想知道：</p>
+<ul>
+<li>第一个关节变化一点，末端 x 会变化多少？</li>
+<li>第一个关节变化一点，末端 y 会变化多少？</li>
+<li>第二个关节变化一点，末端 x 会变化多少？</li>
+<li>第二个关节变化一点，末端 y 会变化多少？</li>
+</ul>
+<p>把这四个导数排列起来，就得到了雅可比矩阵。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>J</mi><mo>=</mo><mrow><mo stretchy="true" form="prefix">[</mo><mtable><mtr><mtd columnalign="center" style="text-align: center"><mfrac><mrow><mi>∂</mi><mi>x</mi></mrow><mrow><mi>∂</mi><msub><mi>q</mi><mn>1</mn></msub></mrow></mfrac></mtd><mtd columnalign="center" style="text-align: center"><mfrac><mrow><mi>∂</mi><mi>x</mi></mrow><mrow><mi>∂</mi><msub><mi>q</mi><mn>2</mn></msub></mrow></mfrac></mtd></mtr><mtr><mtd columnalign="center" style="text-align: center"><mfrac><mrow><mi>∂</mi><mi>y</mi></mrow><mrow><mi>∂</mi><msub><mi>q</mi><mn>1</mn></msub></mrow></mfrac></mtd><mtd columnalign="center" style="text-align: center"><mfrac><mrow><mi>∂</mi><mi>y</mi></mrow><mrow><mi>∂</mi><msub><mi>q</mi><mn>2</mn></msub></mrow></mfrac></mtd></mtr></mtable><mo stretchy="true" form="postfix">]</mo></mrow></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+J=
+\begin{bmatrix}
+\frac{\partial x}{\partial q_1}&amp;
+\frac{\partial x}{\partial q_2}\\
+\frac{\partial y}{\partial q_1}&amp;
+\frac{\partial y}{\partial q_2}
+\end{bmatrix}
+}
+</annotation></semantics></math></p>
+<p>其中 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>∂</mi><annotation encoding="application/x-tex">\partial</annotation></semantics></math> 表示偏导数，即只改变某一个输入，其他输入暂时保持不变。</p>
+<p>通过这个矩阵，可以直接计算末端速度。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msub><mi>v</mi><mrow><mi mathvariant="normal">末</mi><mi mathvariant="normal">端</mi></mrow></msub><mo>=</mo><mi>J</mi><msub><mi>v</mi><mrow><mi mathvariant="normal">关</mi><mi mathvariant="normal">节</mi></mrow></msub></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+v_{\mathrm{末端}}=Jv_{\mathrm{关节}}
+}
+</annotation></semantics></math></p>
+<p>例如</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>J</mi><mo>=</mo><mrow><mo stretchy="true" form="prefix">[</mo><mtable><mtr><mtd columnalign="center" style="text-align: center"><mn>2</mn></mtd><mtd columnalign="center" style="text-align: center"><mn>1</mn></mtd></mtr><mtr><mtd columnalign="center" style="text-align: center"><mn>1</mn></mtd><mtd columnalign="center" style="text-align: center"><mn>3</mn></mtd></mtr></mtable><mo stretchy="true" form="postfix">]</mo></mrow></mrow><annotation encoding="application/x-tex">
+J=
+\begin{bmatrix}
+2&amp;1\\
+1&amp;3
+\end{bmatrix}
+</annotation></semantics></math></p>
+<p>关节速度为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>v</mi><mo>=</mo><mrow><mo stretchy="true" form="prefix">[</mo><mtable><mtr><mtd columnalign="center" style="text-align: center"><mn>1</mn></mtd></mtr><mtr><mtd columnalign="center" style="text-align: center"><mn>2</mn></mtd></mtr></mtable><mo stretchy="true" form="postfix">]</mo></mrow></mrow><annotation encoding="application/x-tex">
+v=
+\begin{bmatrix}
+1\\
+2
+\end{bmatrix}
+</annotation></semantics></math></p>
+<p>那么末端速度就是</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>J</mi><mi>v</mi><mo>=</mo><mrow><mo stretchy="true" form="prefix">[</mo><mtable><mtr><mtd columnalign="center" style="text-align: center"><mn>2</mn><mo>×</mo><mn>1</mn><mo>+</mo><mn>1</mn><mo>×</mo><mn>2</mn></mtd></mtr><mtr><mtd columnalign="center" style="text-align: center"><mn>1</mn><mo>×</mo><mn>1</mn><mo>+</mo><mn>3</mn><mo>×</mo><mn>2</mn></mtd></mtr></mtable><mo stretchy="true" form="postfix">]</mo></mrow><mo>=</mo><mrow><mo stretchy="true" form="prefix">[</mo><mtable><mtr><mtd columnalign="center" style="text-align: center"><mn>4</mn></mtd></mtr><mtr><mtd columnalign="center" style="text-align: center"><mn>7</mn></mtd></mtr></mtable><mo stretchy="true" form="postfix">]</mo></mrow></mrow><annotation encoding="application/x-tex">
+Jv=
+\begin{bmatrix}
+2\times1+1\times2\\
+1\times1+3\times2
+\end{bmatrix}
+=
+\begin{bmatrix}
+4\\
+7
+\end{bmatrix}
+</annotation></semantics></math></p>
+<p>这就是雅可比矩阵最基本的用途。</p>
+<h2 id="mujoco-中有很多种雅可比矩阵">2.3 MuJoCo 中有很多种雅可比矩阵</h2>
+<p>这一点非常容易混淆。</p>
+<div class="wide"><table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th>雅可比矩阵</th>
+<th>表示什么</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>运动学雅可比 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>J</mi><mrow><mi mathvariant="normal">k</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">n</mi></mrow></msub><annotation encoding="application/x-tex">J_{\mathrm{kin}}</annotation></semantics></math></td>
+<td>关节变化对末端运动的影响</td>
+<td>IK、机械臂控制</td>
+</tr>
+<tr>
+<td>约束雅可比 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>J</mi><annotation encoding="application/x-tex">J</annotation></semantics></math></td>
+<td>关节速度对接触点相对速度的影响</td>
+<td>接触和摩擦求解</td>
+</tr>
+<tr>
+<td>力的速度雅可比 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>D</mi><annotation encoding="application/x-tex">D</annotation></semantics></math></td>
+<td>速度变化对力的影响</td>
+<td>隐式积分</td>
+</tr>
+<tr>
+<td>动力学状态雅可比</td>
+<td>当前状态变化对下一状态的影响</td>
+<td>轨迹优化、MPC</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>雅可比是一种数学工具。任何多个输入到多个输出的函数，都可以有自己的雅可比矩阵。</strong></p>
+<p>你提到的第二个问题，从描述和实际复现结果来看，最符合的是第三种，即</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mfrac><mrow><mi>∂</mi><mi>F</mi></mrow><mrow><mi>∂</mi><mi>v</mi></mrow></mfrac></mrow><annotation encoding="application/x-tex">
+D=\frac{\partial F}{\partial v}
+</annotation></semantics></math></p>
+<p>后面重点讲它。</p>
+<hr />
+<h1 id="s3">三、第一个问题的基础——物体接触时到底发生了什么</h1>
+<p>假设桌面上放了一个 1 kg 的物体。</p>
+<pre class="text"><code>                  重力 mg = 9.81 N
+                         ↓
+                  ┌───────────┐
+                  │           │
+                  │   1 kg    │
+                  │           │
+                  └───────────┘
+══════════════════════════════════════ 桌面
+                         ↑
+                  支持力 N = 9.81 N</code></pre>
+<p>物体保持静止，所以</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">
+a=0
+</annotation></semantics></math></p>
+<p>根据牛顿第二定律</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>−</mo><mi>m</mi><mi>g</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">
+N-mg=0
+</annotation></semantics></math></p>
+<p>得到</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mi>m</mi><mi>g</mi><mo>=</mo><mn>9.81</mn><mspace width="0.222em"></mspace><mi mathvariant="normal">N</mi></mrow><annotation encoding="application/x-tex">
+N=mg=9.81\ \mathrm{N}
+</annotation></semantics></math></p>
+<p>这个支持力就是一种约束力。</p>
+<p>桌面限制了物体向下运动，因此产生了一个向上的力。</p>
+<h2 id="什么是约束-constraint">3.1 什么是约束 Constraint</h2>
+<p>约束就是物体运动时必须满足的条件。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th>现实中的现象</th>
+<th>仿真中的约束</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>物体不能穿过桌面</td>
+<td>非穿透约束</td>
+</tr>
+<tr>
+<td>机器人关节不能无限旋转</td>
+<td>关节限位约束</td>
+</tr>
+<tr>
+<td>两个零件焊接后相对位置不能变化</td>
+<td>等式约束</td>
+</tr>
+<tr>
+<td>物体受到摩擦，不容易滑动</td>
+<td>摩擦约束</td>
+</tr>
+<tr>
+<td>绳子不能无限伸长</td>
+<td>长度约束</td>
+</tr>
+</tbody>
+</table></div>
+<p>假设物体底部到桌面的距离为 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>r</mi><annotation encoding="application/x-tex">r</annotation></semantics></math>。</p>
+<pre class="text"><code>       r &gt; 0                 r = 0                r &lt; 0
+
+     ┌──────┐
+     │ 物体 │              ┌──────┐             ┌──────┐
+     └──────┘              │ 物体 │             │ 物体 │
+                            └──────┘        ─────┼──────┼─────
+────────────────       ────────────────          └──────┘
+
+      分离                    接触                  穿透</code></pre>
+<p>理想的刚体非穿透约束要求</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>r</mi><mo>≥</mo><mn>0</mn></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{r\geq0}
+</annotation></semantics></math></p>
+<p>同时桌面可以推物体，但不能把物体吸下来。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msub><mi>f</mi><mi>n</mi></msub><mo>≥</mo><mn>0</mn></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{f_n\geq0}
+</annotation></semantics></math></p>
+<p>其中 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>f</mi><mi>n</mi></msub><annotation encoding="application/x-tex">f_n</annotation></semantics></math> 是法向接触力。</p>
+<p>理想刚体接触还要求</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>r</mi><msub><mi>f</mi><mi>n</mi></msub><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">
+r f_n=0
+</annotation></semantics></math></p>
+<p>表示：</p>
+<ul>
+<li>有间隙时，没有支持力。</li>
+<li>有支持力时，物体必须接触桌面。</li>
+</ul>
+<p>这叫作<strong>互补条件（Complementarity Condition）</strong>。</p>
+<p>真实数值仿真中，要同时严格满足大量接触的这些条件，是非常困难的。</p>
+<p>MuJoCo 采用了软约束模型。</p>
+<hr />
+<h2 id="硬约束和软约束有什么区别">3.2 硬约束和软约束有什么区别</h2>
+<h3 id="硬约束">硬约束</h3>
+<p>假设桌面绝对坚硬。</p>
+<pre class="text"><code>       ┌─────────┐
+       │  物体   │
+       └─────────┘
+═════════════════════</code></pre>
+<p>无论受到多大的力，物体都不能穿透桌面。</p>
+<h3 id="软约束">软约束</h3>
+<p>允许物体产生少量穿透，再通过恢复力把物体推回来。</p>
+<pre class="text"><code>       ┌─────────┐
+       │  物体   │
+═══════╪═════════╪═════
+       └─────────┘
+          ↑ ↑ ↑
+         恢复力</code></pre>
+<p>可以近似想象成桌面下方放了一排弹簧和阻尼器。</p>
+<p>它的优点包括：</p>
+<ul>
+<li>数学问题更容易求解。</li>
+<li>多点接触时更容易处理力的分配。</li>
+<li>可以模拟一定程度的材料柔顺性。</li>
+<li>便于计算逆动力学。</li>
+</ul>
+<p>代价就是允许存在一定约束误差。</p>
+<p><strong>MuJoCo 的 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>R</mi><annotation encoding="application/x-tex">R</annotation></semantics></math> 正是这种软约束数学模型中的核心参数之一。</strong></p>
+<p>但它不能简单地等价成现实材料中的某一个弹簧常数。</p>
+<hr />
+<h1 id="s4">四、MuJoCo 如何让接触物体恢复正常位置</h1>
+<p>这里需要先理解弹簧和阻尼。</p>
+<h2 id="弹簧是什么">4.1 弹簧是什么</h2>
+<p>假设一个小球连接了一根弹簧。</p>
+<pre class="text"><code>墙壁
+│
+│/\/\/\/\/\/\/\/\ [物体]
+│</code></pre>
+<p>把物体向右拉得越远，弹簧向左拉回来的力越大。</p>
+<p>胡克定律为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>F</mi><mo>=</mo><mi>−</mi><mi>k</mi><mi>x</mi></mrow><annotation encoding="application/x-tex">
+F=-kx
+</annotation></semantics></math></p>
+<p>其中：</p>
+<ul>
+<li><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>x</mi><annotation encoding="application/x-tex">x</annotation></semantics></math> 是偏离平衡位置的距离。</li>
+<li><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math> 是弹簧刚度。</li>
+<li>负号表示力的方向与偏移方向相反。</li>
+</ul>
+<p>假设</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>=</mo><mn>1000</mn><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">N</mi><mi mathvariant="normal">/</mi><mi mathvariant="normal">m</mi></mrow></mrow><annotation encoding="application/x-tex">
+k=1000\ \mathrm{N/m}
+</annotation></semantics></math></p>
+<p>那么：</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th style="text-align: right;">偏移距离</th>
+<th style="text-align: right;">恢复力大小</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">1 mm</td>
+<td style="text-align: right;">1 N</td>
+</tr>
+<tr>
+<td style="text-align: right;">5 mm</td>
+<td style="text-align: right;">5 N</td>
+</tr>
+<tr>
+<td style="text-align: right;">10 mm</td>
+<td style="text-align: right;">10 N</td>
+</tr>
+</tbody>
+</table></div>
+<p>但只有弹簧容易造成往返振荡。</p>
+<p>物体被拉回平衡位置时，已经具有一定速度，因此会冲过平衡位置，然后再被拉回来。</p>
+<hr />
+<h2 id="阻尼是什么">4.2 阻尼是什么</h2>
+<p>阻尼可以理解成一种阻碍运动的作用。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>F</mi><mo>=</mo><mi>−</mi><mi>b</mi><mi>v</mi></mrow><annotation encoding="application/x-tex">
+F=-bv
+</annotation></semantics></math></p>
+<p>其中：</p>
+<ul>
+<li><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>b</mi><annotation encoding="application/x-tex">b</annotation></semantics></math> 是阻尼系数。</li>
+<li><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>v</mi><annotation encoding="application/x-tex">v</annotation></semantics></math> 是当前速度。</li>
+</ul>
+<p>运动越快，阻碍运动的力越大。</p>
+<p>弹簧和阻尼结合起来，就是</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>F</mi><mo>=</mo><mi>−</mi><mi>k</mi><mi>x</mi><mo>−</mo><mi>b</mi><mi>v</mi></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{F=-kx-bv}
+</annotation></semantics></math></p>
+<p>两者分工非常明确。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th>部分</th>
+<th>功能</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>弹簧 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mi>k</mi><mi>x</mi></mrow><annotation encoding="application/x-tex">-kx</annotation></semantics></math></td>
+<td>把错误的位置拉回去</td>
+</tr>
+<tr>
+<td>阻尼 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mi>b</mi><mi>v</mi></mrow><annotation encoding="application/x-tex">-bv</annotation></semantics></math></td>
+<td>减少运动速度，抑制来回振荡</td>
+</tr>
+</tbody>
+</table></div>
+<p>这和 PD 控制非常相似，后面还会碰到。</p>
+<hr />
+<h2 id="mujoco-的参考加速度-aref">4.3 MuJoCo 的参考加速度 aref</h2>
+<p>MuJoCo 在构建约束时，会计算一个<strong>参考加速度（Reference Acceleration）</strong>。</p>
+<p>可以理解成：</p>
+<blockquote>
+<p>如果这个接触约束完全按照我的预期工作，我希望接触点以多大的加速度恢复正常状态？</p>
+</blockquote>
+<p>其公式为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub><mo>=</mo><mi>−</mi><mi>b</mi><mi>v</mi><mo>−</mo><mi>k</mi><mi>d</mi><mi>r</mi></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+a_{\mathrm{ref}}=-bv-kdr
+}
+</annotation></semantics></math></p>
+<p>其中：</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th>参数</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>r</mi><annotation encoding="application/x-tex">r</annotation></semantics></math></td>
+<td>约束位置误差，接触中通常与穿透深度有关</td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>v</mi><annotation encoding="application/x-tex">v</annotation></semantics></math></td>
+<td>约束方向上的相对速度</td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math></td>
+<td>恢复位置的刚度参数</td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>b</mi><annotation encoding="application/x-tex">b</annotation></semantics></math></td>
+<td>消除速度的阻尼参数</td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>d</mi><annotation encoding="application/x-tex">d</annotation></semantics></math></td>
+<td>阻抗参数，决定约束强度</td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub><annotation encoding="application/x-tex">a_{\mathrm{ref}}</annotation></semantics></math></td>
+<td>求解器希望实现的加速度</td>
+</tr>
+</tbody>
+</table></div>
+<p>注意，这里的 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>,</mo><mi>b</mi></mrow><annotation encoding="application/x-tex">k,b</annotation></semantics></math> 是加速度形式的参数，与前面弹簧力公式中的参数单位有所不同。</p>
+<p>这是 MuJoCo 3.3.7 的真实源码。</p>
+<pre class="c"><code>d-&gt;efc_aref[i] = -KBIP[4*i+1]*d-&gt;efc_vel[i]
+                 -KBIP[4*i]*KBIP[4*i+2]*
+                 (d-&gt;efc_pos[i]-d-&gt;efc_margin[i]);</code></pre>
+<p>代码中的映射如下。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th>源码</th>
+<th>数学符号</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>KBIP[4*i]</code></td>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math></td>
+</tr>
+<tr>
+<td><code>KBIP[4*i+1]</code></td>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>b</mi><annotation encoding="application/x-tex">b</annotation></semantics></math></td>
+</tr>
+<tr>
+<td><code>KBIP[4*i+2]</code></td>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>d</mi><annotation encoding="application/x-tex">d</annotation></semantics></math></td>
+</tr>
+<tr>
+<td><code>efc_vel</code></td>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>v</mi><annotation encoding="application/x-tex">v</annotation></semantics></math></td>
+</tr>
+<tr>
+<td><code>efc_pos - efc_margin</code></td>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>r</mi><annotation encoding="application/x-tex">r</annotation></semantics></math></td>
+</tr>
+<tr>
+<td><code>efc_aref</code></td>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub><annotation encoding="application/x-tex">a_{\mathrm{ref}}</annotation></semantics></math></td>
+</tr>
+</tbody>
+</table></div>
+<p>源码：<a href="https://github.com/google-deepmind/mujoco/blob/3.3.7/src/engine/engine_core_constraint.c#L2220-L2228">engine_core_constraint.c 第 2220–2228 行</a></p>
+<p>这里还有一个重要细节。</p>
+<p><strong>对于椭圆摩擦锥中的切向摩擦约束，MuJoCo 直接将 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math> 设置为 0。</strong></p>
+<p>所以摩擦方向上的参考加速度为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub><mo>=</mo><mi>−</mi><mi>b</mi><mi>v</mi></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{a_{\mathrm{ref}}=-bv}
+</annotation></semantics></math></p>
+<p>这意味着它主要根据当前滑动速度来尝试消除滑动，通常没有一个能够记住最初接触位置的切向弹簧。</p>
+<p>这是理解第一个问题的关键。</p>
+<hr />
+<h1 id="s5">五、终于讲到正则化矩阵 R</h1>
+<h2 id="什么叫正则化">5.1 什么叫正则化</h2>
+<p>先举一个与机器人无关的例子。</p>
+<p>假设你希望找到一个数 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>x</mi><annotation encoding="application/x-tex">x</annotation></semantics></math>，使它尽可能接近 10。</p>
+<p>可以构造一个代价函数</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>L</mi><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo>−</mo><mn>10</mn><msup><mo stretchy="false" form="postfix">)</mo><mn>2</mn></msup></mrow><annotation encoding="application/x-tex">
+L(x)=(x-10)^2
+</annotation></semantics></math></p>
+<p>这个函数越小越好。</p>
+<p>显然最好的答案是</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>=</mo><mn>10</mn></mrow><annotation encoding="application/x-tex">
+x=10
+</annotation></semantics></math></p>
+<p>因为此时代价为 0。</p>
+<p>但现在额外增加一项</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>L</mi><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo>−</mo><mn>10</mn><msup><mo stretchy="false" form="postfix">)</mo><mn>2</mn></msup><mo>+</mo><mi>R</mi><msup><mi>x</mi><mn>2</mn></msup></mrow><annotation encoding="application/x-tex">
+L(x)=(x-10)^2+Rx^2
+</annotation></semantics></math></p>
+<p>第二项的作用是惩罚过大的 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>x</mi><annotation encoding="application/x-tex">x</annotation></semantics></math>。</p>
+<p>当 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>R</mi><annotation encoding="application/x-tex">R</annotation></semantics></math> 不同时，最优解也会不同。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>x</mi><mo>*</mo></msup><mo>=</mo><mfrac><mn>10</mn><mrow><mn>1</mn><mo>+</mo><mi>R</mi></mrow></mfrac></mrow><annotation encoding="application/x-tex">
+x^*=\frac{10}{1+R}
+</annotation></semantics></math></p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th style="text-align: right;">R</th>
+<th style="text-align: right;">最优解</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">10</td>
+</tr>
+<tr>
+<td style="text-align: right;">0.01</td>
+<td style="text-align: right;">9.901</td>
+</tr>
+<tr>
+<td style="text-align: right;">0.1</td>
+<td style="text-align: right;">9.091</td>
+</tr>
+<tr>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">5</td>
+</tr>
+<tr>
+<td style="text-align: right;">9</td>
+<td style="text-align: right;">1</td>
+</tr>
+</tbody>
+</table></div>
+<p>你会发现：</p>
+<p>引入 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>R</mi><annotation encoding="application/x-tex">R</annotation></semantics></math> 后，求解器既需要考虑原来的目标，也需要考虑新增的惩罚项。</p>
+<p>它可能不再选择完全满足原始目标的解。</p>
+<p>这就是正则化（Regularization）的基本思想。</p>
+<hr />
+<h2 id="为什么物理仿真需要正则化">5.2 为什么物理仿真需要正则化</h2>
+<p>假设一个箱子放在四个支撑点上。</p>
+<pre class="text"><code>             100 N
+               ↓
+      ┌─────────────────┐
+      │                 │
+      └─────────────────┘
+        ↑    ↑    ↑    ↑
+        f1   f2   f3   f4</code></pre>
+<p>要求箱子保持静止，那么四个支撑力的和需要满足</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>f</mi><mn>1</mn></msub><mo>+</mo><msub><mi>f</mi><mn>2</mn></msub><mo>+</mo><msub><mi>f</mi><mn>3</mn></msub><mo>+</mo><msub><mi>f</mi><mn>4</mn></msub><mo>=</mo><mn>100</mn></mrow><annotation encoding="application/x-tex">
+f_1+f_2+f_3+f_4=100
+</annotation></semantics></math></p>
+<p>同时需要满足力矩平衡。</p>
+<p>即使加入力矩平衡，某些对称或冗余接触情况下依然可能存在多组合法解。</p>
+<p>现实中的接触力分配取决于：</p>
+<ul>
+<li>材料变形。</li>
+<li>接触面微观结构。</li>
+<li>支撑点高度差。</li>
+<li>结构刚度。</li>
+<li>历史受力状态。</li>
+</ul>
+<p>刚体模型通常没有完整描述这些信息。</p>
+<p>这时正则化可以帮助求解器从多种可能的接触力中选出一个稳定、唯一的解。</p>
+<p>例如增加下面的代价。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>R</mi><mo stretchy="false" form="prefix">(</mo><msubsup><mi>f</mi><mn>1</mn><mn>2</mn></msubsup><mo>+</mo><msubsup><mi>f</mi><mn>2</mn><mn>2</mn></msubsup><mo>+</mo><msubsup><mi>f</mi><mn>3</mn><mn>2</mn></msubsup><mo>+</mo><msubsup><mi>f</mi><mn>4</mn><mn>2</mn></msubsup><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">
+R(f_1^2+f_2^2+f_3^2+f_4^2)
+</annotation></semantics></math></p>
+<p>对于对称情况，它倾向于选择均匀分布的支撑力。</p>
+<p>因此，<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>R</mi><annotation encoding="application/x-tex">R</annotation></semantics></math> 本身有非常明确的数学意义。</p>
+<p>问题在于，这种数学选择不一定完全符合真实接触材料的物理规律。</p>
+<hr />
+<h2 id="mujoco-实际求解的数学问题">5.3 MuJoCo 实际求解的数学问题</h2>
+<p>MuJoCo 可以将接触力求解写成下面的优化问题。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><munder><mi mathvariant="normal">minimize</mi><mrow><mi>f</mi><mo>∈</mo><mi mathvariant="normal">Ω</mi></mrow></munder><mspace width="1.0em"></mspace><mfrac><mn>1</mn><mn>2</mn></mfrac><msup><mi>f</mi><mi>T</mi></msup><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>+</mo><mi>R</mi><mo stretchy="false" form="postfix">)</mo><mi>f</mi><mo>+</mo><msup><mi>f</mi><mi>T</mi></msup><mo stretchy="false" form="prefix">(</mo><msub><mi>a</mi><mn>0</mn></msub><mo>−</mo><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub><mo stretchy="false" form="postfix">)</mo></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+\underset{f\in\Omega}{\operatorname{minimize}}
+\quad
+\frac12 f^T(A+R)f+
+f^T(a_0-a_{\mathrm{ref}})
+}
+</annotation></semantics></math></p>
+<p>这个公式乍一看比较复杂，我们一项项拆开。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th>符号</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>f</mi><annotation encoding="application/x-tex">f</annotation></semantics></math></td>
+<td>我们要求解的接触力</td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi mathvariant="normal">Ω</mi><annotation encoding="application/x-tex">\Omega</annotation></semantics></math></td>
+<td>接触力必须满足的范围，例如摩擦锥</td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>A</mi><annotation encoding="application/x-tex">A</annotation></semantics></math></td>
+<td>接触力对约束方向加速度的影响</td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>R</mi><annotation encoding="application/x-tex">R</annotation></semantics></math></td>
+<td>正则化矩阵</td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>a</mi><mn>0</mn></msub><annotation encoding="application/x-tex">a_0</annotation></semantics></math></td>
+<td>没有约束力时的约束空间加速度</td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub><annotation encoding="application/x-tex">a_{\mathrm{ref}}</annotation></semantics></math></td>
+<td>希望约束实现的参考加速度</td>
+</tr>
+</tbody>
+</table></div>
+<p>这里的</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>A</mi><mo>=</mo><mi>J</mi><msup><mi>M</mi><mrow><mi>−</mi><mn>1</mn></mrow></msup><msup><mi>J</mi><mi>T</mi></msup></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{A=JM^{-1}J^T}
+</annotation></semantics></math></p>
+<p>叫作约束空间逆惯性矩阵，也经常被称为 Delassus 算子。</p>
+<p>你现在只需要记住，它描述的是：</p>
+<p><strong>在接触点施加一个力，能够使接触点产生多大的加速度变化。</strong></p>
+<p>对一个只能水平移动的 1 kg 滑块来说，这个复杂的矩阵就退化成</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>A</mi><mo>=</mo><mfrac><mn>1</mn><mi>m</mi></mfrac><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">
+A=\frac1m=1
+</annotation></semantics></math></p>
+<p>因此我们完全可以先用单个数字理解。</p>
+<hr />
+<h2 id="推导-r-为什么会导致约束误差">5.4 推导 R 为什么会导致约束误差</h2>
+<p>假设只有一个方向，并且当前接触力没有达到摩擦力上限。</p>
+<p>那么上面的复杂公式可以简化成</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>L</mi><mo stretchy="false" form="prefix">(</mo><mi>f</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mfrac><mn>1</mn><mn>2</mn></mfrac><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>+</mo><mi>R</mi><mo stretchy="false" form="postfix">)</mo><msup><mi>f</mi><mn>2</mn></msup><mo>+</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>a</mi><mn>0</mn></msub><mo>−</mo><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub><mo stretchy="false" form="postfix">)</mo><mi>f</mi></mrow><annotation encoding="application/x-tex">
+L(f)=\frac12(A+R)f^2+(a_0-a_{\mathrm{ref}})f
+</annotation></semantics></math></p>
+<p>一个开口向上的抛物线在最低点的导数为零，所以</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mfrac><mrow><mi>d</mi><mi>L</mi></mrow><mrow><mi>d</mi><mi>f</mi></mrow></mfrac><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>+</mo><mi>R</mi><mo stretchy="false" form="postfix">)</mo><mi>f</mi><mo>+</mo><msub><mi>a</mi><mn>0</mn></msub><mo>−</mo><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">
+\frac{dL}{df}
+=(A+R)f+a_0-a_{\mathrm{ref}}=0
+</annotation></semantics></math></p>
+<p>得到</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>f</mi><mo>=</mo><mfrac><mrow><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub><mo>−</mo><msub><mi>a</mi><mn>0</mn></msub></mrow><mrow><mi>A</mi><mo>+</mo><mi>R</mi></mrow></mfrac></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+f=\frac{a_{\mathrm{ref}}-a_0}{A+R}
+}
+</annotation></semantics></math></p>
+<p>而实际产生的加速度为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>=</mo><msub><mi>a</mi><mn>0</mn></msub><mo>+</mo><mi>A</mi><mi>f</mi></mrow><annotation encoding="application/x-tex">
+a=a_0+Af
+</annotation></semantics></math></p>
+<p>把前面的 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>f</mi><annotation encoding="application/x-tex">f</annotation></semantics></math> 代入</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>=</mo><msub><mi>a</mi><mn>0</mn></msub><mo>+</mo><mi>A</mi><mfrac><mrow><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub><mo>−</mo><msub><mi>a</mi><mn>0</mn></msub></mrow><mrow><mi>A</mi><mo>+</mo><mi>R</mi></mrow></mfrac></mrow><annotation encoding="application/x-tex">
+a=a_0+
+A\frac{a_{\mathrm{ref}}-a_0}{A+R}
+</annotation></semantics></math></p>
+<p>整理之后</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>a</mi><mo>=</mo><mfrac><mi>R</mi><mrow><mi>A</mi><mo>+</mo><mi>R</mi></mrow></mfrac><msub><mi>a</mi><mn>0</mn></msub><mo>+</mo><mfrac><mi>A</mi><mrow><mi>A</mi><mo>+</mo><mi>R</mi></mrow></mfrac><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+a=\frac{R}{A+R}a_0+
+\frac{A}{A+R}a_{\mathrm{ref}}
+}
+</annotation></semantics></math></p>
+<p>这个公式是理解 MuJoCo 软约束的核心。</p>
+<h3 id="当-r0">当 R=0</h3>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>=</mo><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub></mrow><annotation encoding="application/x-tex">
+a=a_{\mathrm{ref}}
+</annotation></semantics></math></p>
+<p>在这个简化条件下，实际加速度完全满足约束要求。</p>
+<h3 id="当-r-很大">当 R 很大</h3>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>≈</mo><msub><mi>a</mi><mn>0</mn></msub></mrow><annotation encoding="application/x-tex">
+a\approx a_0
+</annotation></semantics></math></p>
+<p>约束几乎不起作用。</p>
+<h3 id="当-r-介于两者之间">当 R 介于两者之间</h3>
+<p>实际加速度是自由运动加速度和参考加速度之间的加权平均。</p>
+<p>例如</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>A</mi><mo>=</mo><mn>1</mn><mo>,</mo><mspace width="1.0em"></mspace><mi>R</mi><mo>=</mo><mfrac><mn>1</mn><mn>9</mn></mfrac></mrow><annotation encoding="application/x-tex">
+A=1,\quad R=\frac19
+</annotation></semantics></math></p>
+<p>那么</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>=</mo><mn>0.1</mn><msub><mi>a</mi><mn>0</mn></msub><mo>+</mo><mn>0.9</mn><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub></mrow><annotation encoding="application/x-tex">
+a=0.1a_0+0.9a_{\mathrm{ref}}
+</annotation></semantics></math></p>
+<p>假设自由运动会产生 10 m/s² 的加速度，而约束希望物体保持静止。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>a</mi><mn>0</mn></msub><mo>=</mo><mn>10</mn></mrow><annotation encoding="application/x-tex">
+a_0=10
+</annotation></semantics></math></p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">
+a_{\mathrm{ref}}=0
+</annotation></semantics></math></p>
+<p>最终</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>=</mo><mn>0.1</mn><mo>×</mo><mn>10</mn><mo>+</mo><mn>0.9</mn><mo>×</mo><mn>0</mn><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">
+a=0.1\times10+0.9\times0=1
+</annotation></semantics></math></p>
+<p>物体仍然产生了 1 m/s² 的加速度。</p>
+<p><strong>这就是正则化允许存在约束误差的直接数学原因。</strong></p>
+<p>另一个非常值得记住的等价公式是</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>a</mi><mo>−</mo><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub><mo>=</mo><mi>−</mi><mi>R</mi><mi>f</mi></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+a-a_{\mathrm{ref}}=-Rf
+}
+</annotation></semantics></math></p>
+<p>这个等式适用于刚才讨论的未触及约束边界的情况。</p>
+<p>它说明，在接触力非零且 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>R</mi><mo>&gt;</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">R&gt;0</annotation></semantics></math> 时，实际加速度与期望加速度之间一般存在偏差。</p>
+<hr />
+<h1 id="s6">六、MuJoCo 中 solimp、solref 和 R 的关系</h1>
+<p>你应该在很多机器人 XML 中见到过类似配置。</p>
+<pre class="xml"><code>&lt;geom
+    solimp=&quot;0.9 0.95 0.001 0.5 2&quot;
+    solref=&quot;0.02 1&quot;
+    friction=&quot;1 0.005 0.0001&quot;
+/&gt;</code></pre>
+<p>现在可以把这些参数和上面的数学公式对应起来了。</p>
+<h2 id="solimp-决定约束强度">6.1 solimp 决定约束强度</h2>
+<p><code>solimp</code> 是 Solver Impedance 的缩写。</p>
+<p>它的五个参数为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>d</mi><mn>0</mn></msub><mo>,</mo><msub><mi>d</mi><mrow><mi mathvariant="normal">w</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">d</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">h</mi></mrow></msub><mo>,</mo><mrow><mi mathvariant="normal">w</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">d</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">h</mi></mrow><mo>,</mo><mrow><mi mathvariant="normal">m</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">d</mi><mi mathvariant="normal">p</mi><mi mathvariant="normal">o</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">n</mi><mi mathvariant="normal">t</mi></mrow><mo>,</mo><mrow><mi mathvariant="normal">p</mi><mi mathvariant="normal">o</mi><mi mathvariant="normal">w</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">r</mi></mrow><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">
+(d_0,d_{\mathrm{width}},\mathrm{width},
+\mathrm{midpoint},\mathrm{power})
+</annotation></semantics></math></p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th>参数</th>
+<th style="text-align: right;">示例值</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>d</mi><mn>0</mn></msub><annotation encoding="application/x-tex">d_0</annotation></semantics></math></td>
+<td style="text-align: right;">0.9</td>
+<td>约束误差接近零时的阻抗</td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>d</mi><mrow><mi mathvariant="normal">w</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">d</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">h</mi></mrow></msub><annotation encoding="application/x-tex">d_{\mathrm{width}}</annotation></semantics></math></td>
+<td style="text-align: right;">0.95</td>
+<td>误差达到指定宽度时的阻抗</td>
+</tr>
+<tr>
+<td>width</td>
+<td style="text-align: right;">0.001</td>
+<td>阻抗变化对应的误差范围</td>
+</tr>
+<tr>
+<td>midpoint</td>
+<td style="text-align: right;">0.5</td>
+<td>曲线中点</td>
+</tr>
+<tr>
+<td>power</td>
+<td style="text-align: right;">2</td>
+<td>曲线形状</td>
+</tr>
+</tbody>
+</table></div>
+<p>可以粗略理解成：</p>
+<pre class="text"><code>约束阻抗 d
+ 1.00 │
+ 0.95 │                     ╭────────
+      │                  ╭──╯
+      │               ╭──╯
+ 0.90 │───────────────╯
+      │
+      └──────────────────────────────
+         0                  1 mm
+                   穿透深度</code></pre>
+<p>MuJoCo 计算 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>R</mi><annotation encoding="application/x-tex">R</annotation></semantics></math> 的实际源码如下。</p>
+<pre class="c"><code>R[i+j] = mju_max(
+    mjMINVAL,
+    (1-imp)*d-&gt;efc_diagApprox[i+j]/imp
+);</code></pre>
+<p>对应数学公式</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msub><mi>R</mi><mi>i</mi></msub><mo>≈</mo><mfrac><mrow><mn>1</mn><mo>−</mo><msub><mi>d</mi><mi>i</mi></msub></mrow><msub><mi>d</mi><mi>i</mi></msub></mfrac><msub><mover><mi>A</mi><mo accent="true">̂</mo></mover><mrow><mi>i</mi><mi>i</mi></mrow></msub></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+R_i\approx\frac{1-d_i}{d_i}\hat A_{ii}
+}
+</annotation></semantics></math></p>
+<p>其中 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mover><mi>A</mi><mo accent="true">̂</mo></mover><mrow><mi>i</mi><mi>i</mi></mrow></msub><annotation encoding="application/x-tex">\hat A_{ii}</annotation></semantics></math> 是约束空间逆惯性的对角近似。</p>
+<p>源码：<a href="https://github.com/google-deepmind/mujoco/blob/3.3.7/src/engine/engine_core_constraint.c#L1380-L1430">engine_core_constraint.c 第 1380–1430 行</a></p>
+<p>假设 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mover><mi>A</mi><mo accent="true">̂</mo></mover><mrow><mi>i</mi><mi>i</mi></mrow></msub><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">\hat A_{ii}=1</annotation></semantics></math>。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th style="text-align: right;">阻抗 d</th>
+<th style="text-align: right;">正则化 R</th>
+<th>约束表现</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">0.5</td>
+<td style="text-align: right;">1</td>
+<td>很软</td>
+</tr>
+<tr>
+<td style="text-align: right;">0.9</td>
+<td style="text-align: right;">0.111111</td>
+<td>偏软</td>
+</tr>
+<tr>
+<td style="text-align: right;">0.95</td>
+<td style="text-align: right;">0.052632</td>
+<td>较硬</td>
+</tr>
+<tr>
+<td style="text-align: right;">0.99</td>
+<td style="text-align: right;">0.010101</td>
+<td>很硬</td>
+</tr>
+<tr>
+<td style="text-align: right;">0.999</td>
+<td style="text-align: right;">0.001001</td>
+<td>更接近硬约束</td>
+</tr>
+<tr>
+<td style="text-align: right;">0.9999</td>
+<td style="text-align: right;">0.000100</td>
+<td>非常硬</td>
+</tr>
+</tbody>
+</table></div>
+<p>在上述单自由度近似成立时</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>≈</mo><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>−</mo><mi>d</mi><mo stretchy="false" form="postfix">)</mo><msub><mi>a</mi><mn>0</mn></msub><mo>+</mo><mi>d</mi><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub></mrow><annotation encoding="application/x-tex">
+a\approx(1-d)a_0+d a_{\mathrm{ref}}
+</annotation></semantics></math></p>
+<p>这就是 <code>solimp</code> 最直观的含义。</p>
+<p>多点接触、耦合关节和摩擦锥边界情况下，实际表现会更复杂。</p>
+<hr />
+<h2 id="solref-决定恢复速度">6.2 solref 决定恢复速度</h2>
+<p>常见的正值格式为</p>
+<pre class="xml"><code>solref=&quot;0.02 1&quot;</code></pre>
+<p>第一个参数是时间常数 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>，第二个参数是阻尼比 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>ζ</mi><annotation encoding="application/x-tex">\zeta</annotation></semantics></math>。</p>
+<p>在标准正值格式下</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>b</mi><mo>=</mo><mfrac><mn>2</mn><mrow><msub><mi>d</mi><mrow><mi mathvariant="normal">w</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">d</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">h</mi></mrow></msub><mi>T</mi></mrow></mfrac></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+b=\frac{2}{d_{\mathrm{width}}T}
+}
+</annotation></semantics></math></p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>k</mi><mo>=</mo><mfrac><mn>1</mn><mrow><msubsup><mi>d</mi><mrow><mi mathvariant="normal">w</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">d</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">h</mi></mrow><mn>2</mn></msubsup><msup><mi>T</mi><mn>2</mn></msup><msup><mi>ζ</mi><mn>2</mn></msup></mrow></mfrac></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+k=\frac{1}
+{d_{\mathrm{width}}^2T^2\zeta^2}
+}
+</annotation></semantics></math></p>
+<p>因此：</p>
+<ul>
+<li>时间常数越小，恢复越快。</li>
+<li>时间常数越小，等效刚度也越高。</li>
+<li>阻尼比影响恢复过程中的振荡特性。</li>
+</ul>
+<p>例如取 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>d</mi><mrow><mi mathvariant="normal">w</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">d</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">h</mi></mrow></msub><mo>=</mo><mn>0.95</mn></mrow><annotation encoding="application/x-tex">d_{\mathrm{width}}=0.95</annotation></semantics></math>，阻尼比为 1。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th style="text-align: right;">时间常数 T</th>
+<th style="text-align: right;">b</th>
+<th style="text-align: right;">k</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">0.04 s</td>
+<td style="text-align: right;">52.63</td>
+<td style="text-align: right;">692.52</td>
+</tr>
+<tr>
+<td style="text-align: right;">0.02 s</td>
+<td style="text-align: right;">105.26</td>
+<td style="text-align: right;">2770.08</td>
+</tr>
+<tr>
+<td style="text-align: right;">0.01 s</td>
+<td style="text-align: right;">210.53</td>
+<td style="text-align: right;">11080.33</td>
+</tr>
+<tr>
+<td style="text-align: right;">0.005 s</td>
+<td style="text-align: right;">421.05</td>
+<td style="text-align: right;">44321.33</td>
+</tr>
+</tbody>
+</table></div>
+<p>时间常数缩小一半，刚度会增大到四倍。</p>
+<p>所以盲目把 <code>solref</code> 调得很小，也可能导致积分稳定性问题。</p>
+<p>标准积分器在启用 <code>refsafe</code> 时，通常会限制有效时间常数满足</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>≥</mo><mn>2</mn><mi>h</mi></mrow><annotation encoding="application/x-tex">
+T\geq2h
+</annotation></semantics></math></p>
+<p>这也是为什么增大 timestep，有时候你会发现接触突然变软。</p>
+<p>官方说明：<a href="https://mujoco.readthedocs.io/en/stable/modeling.html#solver-parameters">MuJoCo — Solver parameters</a></p>
+<hr />
+<h1 id="s7">七、第一个问题——为什么静摩擦会失效</h1>
+<p>现在正式分析你提到的第一个问题。</p>
+<h2 id="现实中的静摩擦和动摩擦">7.1 现实中的静摩擦和动摩擦</h2>
+<p>假设桌面上有一个 1 kg 的物体。</p>
+<p>摩擦系数为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>μ</mi><mo>=</mo><mn>0.5</mn></mrow><annotation encoding="application/x-tex">
+\mu=0.5
+</annotation></semantics></math></p>
+<p>支持力为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mi>m</mi><mi>g</mi><mo>=</mo><mn>9.81</mn><mspace width="0.222em"></mspace><mi mathvariant="normal">N</mi></mrow><annotation encoding="application/x-tex">
+N=mg=9.81\ \mathrm N
+</annotation></semantics></math></p>
+<p>那么最大静摩擦力为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msub><mi>F</mi><mi mathvariant="normal">max</mi></msub><mo>=</mo><mi>μ</mi><mi>N</mi><mo>=</mo><mn>4.905</mn><mspace width="0.222em"></mspace><mi mathvariant="normal">N</mi></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+F_{\max}=\mu N=4.905\ \mathrm N
+}
+</annotation></semantics></math></p>
+<p>现在我们水平推它。</p>
+<pre class="text"><code>                      1 N
+                       →
+              ┌────────────┐
+              │    1 kg    │
+              └────────────┘
+                ←
+              摩擦力 1 N
+═════════════════════════════════</code></pre>
+<p>理想库仑摩擦模型下：</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th style="text-align: right;">外部推力</th>
+<th style="text-align: right;">静摩擦力</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">0 N</td>
+<td style="text-align: right;">0 N</td>
+<td>静止</td>
+</tr>
+<tr>
+<td style="text-align: right;">1 N</td>
+<td style="text-align: right;">-1 N</td>
+<td>静止</td>
+</tr>
+<tr>
+<td style="text-align: right;">2 N</td>
+<td style="text-align: right;">-2 N</td>
+<td>静止</td>
+</tr>
+<tr>
+<td style="text-align: right;">4 N</td>
+<td style="text-align: right;">-4 N</td>
+<td>静止</td>
+</tr>
+<tr>
+<td style="text-align: right;">4.905 N</td>
+<td style="text-align: right;">-4.905 N</td>
+<td>临界状态</td>
+</tr>
+<tr>
+<td style="text-align: right;">6 N</td>
+<td style="text-align: right;">静摩擦无法维持</td>
+<td>开始滑动</td>
+</tr>
+</tbody>
+</table></div>
+<p>静摩擦的特点非常特殊。</p>
+<p><strong>即使速度为零，摩擦力也完全可以不为零。</strong></p>
+<p>它能够在一个范围内根据外力自动调整。</p>
+<p>数学上写作</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>v</mi><mo>=</mo><mn>0</mn><mspace width="1.0em"></mspace><mo>⇒</mo><mspace width="1.0em"></mspace><msub><mi>f</mi><mi>t</mi></msub><mo>∈</mo><mo stretchy="false" form="prefix">[</mo><mi>−</mi><mi>μ</mi><mi>N</mi><mo>,</mo><mi>μ</mi><mi>N</mi><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">
+v=0
+\quad\Longrightarrow\quad
+f_t\in[-\mu N,\mu N]
+</annotation></semantics></math></p>
+<p>当物体发生滑动时，理想库仑动摩擦满足</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>f</mi><mi>t</mi></msub><mo>=</mo><mi>−</mi><mi>μ</mi><mi>N</mi><mrow><mi mathvariant="normal">sign</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>v</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">
+f_t=-\mu N\operatorname{sign}(v)
+</annotation></semantics></math></p>
+<p>其中 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi mathvariant="normal">sign</mi><annotation encoding="application/x-tex">\operatorname{sign}</annotation></semantics></math> 是符号函数。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">sign</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>v</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mo stretchy="true" form="prefix">{</mo><mtable><mtr><mtd columnalign="left" style="text-align: left"><mn>1</mn></mtd><mtd columnalign="left" style="text-align: left"><mi>v</mi><mo>&gt;</mo><mn>0</mn></mtd></mtr><mtr><mtd columnalign="left" style="text-align: left"><mi>−</mi><mn>1</mn></mtd><mtd columnalign="left" style="text-align: left"><mi>v</mi><mo>&lt;</mo><mn>0</mn></mtd></mtr></mtable></mrow></mrow><annotation encoding="application/x-tex">
+\operatorname{sign}(v)=
+\begin{cases}
+1&amp;v&gt;0\\
+-1&amp;v&lt;0
+\end{cases}
+</annotation></semantics></math></p>
+<p>因此，理想摩擦力与速度的关系大致如下。</p>
+<pre class="text"><code>摩擦力 f
+   ↑
++μN│───────────●
+   │           │
+   │           │  静摩擦可以在
+  0├───────────┼──────────────→ 速度 v
+   │           │  整个范围内取值
+   │           │
+-μN│           ●────────────
+   │</code></pre>
+<p>注意中间那条竖线。</p>
+<p>这意味着当速度为零时，摩擦力可以对应多个不同的值。</p>
+<p>这在数学上叫作集合值关系，也给数值求解带来了困难。</p>
+<p>另外，MuJoCo 常规接触模型通常共用一个滑动摩擦系数，并没有直接提供独立的静摩擦系数和动摩擦系数。因此这里的静动切换主要指黏着（stick）与滑动（slip）的切换。</p>
+<hr />
+<h2 id="mujoco-的摩擦锥">7.2 MuJoCo 的摩擦锥</h2>
+<p>在三维世界中，物体可以沿桌面向任意方向滑动。</p>
+<p>因此摩擦约束写成</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msqrt><mrow><msubsup><mi>f</mi><mi>x</mi><mn>2</mn></msubsup><mo>+</mo><msubsup><mi>f</mi><mi>y</mi><mn>2</mn></msubsup></mrow></msqrt><mo>≤</mo><mi>μ</mi><msub><mi>f</mi><mi>n</mi></msub></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+\sqrt{f_x^2+f_y^2}\leq\mu f_n
+}
+</annotation></semantics></math></p>
+<p>其中：</p>
+<ul>
+<li><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>f</mi><mi>x</mi></msub><mo>,</mo><msub><mi>f</mi><mi>y</mi></msub></mrow><annotation encoding="application/x-tex">f_x,f_y</annotation></semantics></math> 是两个切向摩擦力分量。</li>
+<li><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>f</mi><mi>n</mi></msub><annotation encoding="application/x-tex">f_n</annotation></semantics></math> 是法向支持力。</li>
+</ul>
+<p>三维空间中形成一个圆锥。</p>
+<pre class="text"><code>                 法向力 fn
+                      ↑
+                  /   │   \
+                /     │     \
+              /       │       \
+            /         │         \
+          /           │           \
+        /             │             \
+                      ●
+             切向摩擦力平面</code></pre>
+<p>这就是摩擦锥（Friction Cone）。</p>
+<p>MuJoCo 支持两种常见形式。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th>模式</th>
+<th>XML</th>
+<th>特点</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Pyramidal</td>
+<td><code>cone="pyramidal"</code></td>
+<td>用多面体近似摩擦锥</td>
+</tr>
+<tr>
+<td>Elliptic</td>
+<td><code>cone="elliptic"</code></td>
+<td>使用椭圆摩擦锥</td>
+</tr>
+</tbody>
+</table></div>
+<p>为了更清晰地分析静摩擦问题，下面使用 <code>elliptic</code>。</p>
+<hr />
+<h2 id="为什么-mujoco-中-1-n-的力就能推动物体">7.3 为什么 MuJoCo 中 1 N 的力就能推动物体</h2>
+<p>刚才已经推导过</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>f</mi><mo>=</mo><mfrac><mrow><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub><mo>−</mo><msub><mi>a</mi><mn>0</mn></msub></mrow><mrow><mi>A</mi><mo>+</mo><mi>R</mi></mrow></mfrac></mrow><annotation encoding="application/x-tex">
+f=\frac{a_{\mathrm{ref}}-a_0}{A+R}
+</annotation></semantics></math></p>
+<p>又知道摩擦方向上</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub><mo>=</mo><mi>−</mi><mi>b</mi><mi>v</mi></mrow><annotation encoding="application/x-tex">
+a_{\mathrm{ref}}=-bv
+</annotation></semantics></math></p>
+<p>假设：</p>
+<ul>
+<li>质量 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>m</mi><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">m=1</annotation></semantics></math> kg。</li>
+<li>推力 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>F</mi><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">F=1</annotation></semantics></math> N。</li>
+<li>当前速度 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>v</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">v=0</annotation></semantics></math>。</li>
+<li><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>A</mi><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">A=1</annotation></semantics></math>。</li>
+<li><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>R</mi><mo>=</mo><mn>1</mn><mi>/</mi><mn>9</mn></mrow><annotation encoding="application/x-tex">R=1/9</annotation></semantics></math>。</li>
+</ul>
+<p>那么</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>a</mi><mn>0</mn></msub><mo>=</mo><mfrac><mi>F</mi><mi>m</mi></mfrac><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">
+a_0=\frac Fm=1
+</annotation></semantics></math></p>
+<p>参考加速度为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub><mo>=</mo><mi>−</mi><mi>b</mi><mo>×</mo><mn>0</mn><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">
+a_{\mathrm{ref}}=-b\times0=0
+</annotation></semantics></math></p>
+<p>实际摩擦力为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>f</mi><mo>=</mo><mfrac><mrow><mn>0</mn><mo>−</mo><mn>1</mn></mrow><mrow><mn>1</mn><mo>+</mo><mn>1</mn><mi>/</mi><mn>9</mn></mrow></mfrac></mrow><annotation encoding="application/x-tex">
+f=\frac{0-1}{1+1/9}
+</annotation></semantics></math></p>
+<p>得到</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>f</mi><mo>=</mo><mi>−</mi><mn>0.9</mn><mspace width="0.222em"></mspace><mi mathvariant="normal">N</mi></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{f=-0.9\ \mathrm N}
+</annotation></semantics></math></p>
+<p>现实理想静摩擦应该提供 -1 N。</p>
+<p>但现在只提供了 -0.9 N。</p>
+<p>于是物体受到的合力为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>F</mi><mrow><mi mathvariant="normal">n</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">t</mi></mrow></msub><mo>=</mo><mn>1</mn><mo>−</mo><mn>0.9</mn><mo>=</mo><mn>0.1</mn><mspace width="0.222em"></mspace><mi mathvariant="normal">N</mi></mrow><annotation encoding="application/x-tex">
+F_{\mathrm{net}}=1-0.9=0.1\ \mathrm N
+</annotation></semantics></math></p>
+<p>实际加速度为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>=</mo><mn>0.1</mn><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">m</mi><mi mathvariant="normal">/</mi><msup><mi mathvariant="normal">s</mi><mn mathvariant="normal">2</mn></msup></mrow></mrow><annotation encoding="application/x-tex">
+a=0.1\ \mathrm{m/s^2}
+</annotation></semantics></math></p>
+<p>于是物体开始移动。</p>
+<p>即使外部推力远小于最大静摩擦力 4.905 N。</p>
+<hr />
+<h2 id="为什么最后物体会匀速慢滑">7.4 为什么最后物体会匀速慢滑</h2>
+<p>当物体开始移动后，它具有了速度。</p>
+<p>因此</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub><mo>=</mo><mi>−</mi><mi>b</mi><mi>v</mi></mrow><annotation encoding="application/x-tex">
+a_{\mathrm{ref}}=-bv
+</annotation></semantics></math></p>
+<p>开始产生作用。</p>
+<p>速度越大，求解器给出的反向摩擦作用也越强。</p>
+<p>直到某个时刻，实际摩擦力正好与推力相等。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>f</mi><mo>=</mo><mi>−</mi><mi>F</mi></mrow><annotation encoding="application/x-tex">
+f=-F
+</annotation></semantics></math></p>
+<p>此时</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">
+a=0
+</annotation></semantics></math></p>
+<p>但注意，加速度为零不代表速度为零。</p>
+<p>利用之前的公式</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>−</mo><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub><mo>=</mo><mi>−</mi><mi>R</mi><mi>f</mi></mrow><annotation encoding="application/x-tex">
+a-a_{\mathrm{ref}}=-Rf
+</annotation></semantics></math></p>
+<p>代入</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mo>−</mo><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mi>b</mi><mi>v</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mi>−</mi><mi>R</mi><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mi>F</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">
+0-(-bv)=-R(-F)
+</annotation></semantics></math></p>
+<p>得到</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>b</mi><mi>v</mi><mo>=</mo><mi>R</mi><mi>F</mi></mrow><annotation encoding="application/x-tex">
+bv=RF
+</annotation></semantics></math></p>
+<p>最终</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msub><mi>v</mi><mrow><mi mathvariant="normal">s</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">d</mi><mi mathvariant="normal">y</mi></mrow></msub><mo>=</mo><mfrac><mrow><mi>R</mi><mi>F</mi></mrow><mi>b</mi></mfrac></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+v_{\mathrm{steady}}=\frac{RF}{b}
+}
+</annotation></semantics></math></p>
+<p><strong>这就是 MuJoCo 产生稳定慢滑速度的数学原因。</strong></p>
+<p>这个公式非常值得记住。它适用于这里的单自由度、持续接触、摩擦力尚未饱和的模型。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th>参数变化</th>
+<th>慢滑速度变化</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>R</mi><annotation encoding="application/x-tex">R</annotation></semantics></math> 增大</td>
+<td>更容易滑动</td>
+</tr>
+<tr>
+<td>外力 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>F</mi><annotation encoding="application/x-tex">F</annotation></semantics></math> 增大</td>
+<td>滑动更快</td>
+</tr>
+<tr>
+<td>阻尼 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>b</mi><annotation encoding="application/x-tex">b</annotation></semantics></math> 增大</td>
+<td>滑动更慢</td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>R</mi><annotation encoding="application/x-tex">R</annotation></semantics></math> 趋近零</td>
+<td>慢滑趋近零</td>
+</tr>
+</tbody>
+</table></div>
+<p>直觉上，软摩擦约束有时必须保留一定速度误差，才能维持抵消外力所需要的摩擦力。</p>
+<hr />
+<h1 id="s8">八、实际仿真验证第一个问题</h1>
+<p>我搭建了一个非常简单的 MuJoCo 场景。</p>
+<ul>
+<li>一个 1 kg 的刚体。</li>
+<li>限制旋转，只能水平和竖直移动。</li>
+<li>一个水平地面。</li>
+<li>摩擦系数 0.5。</li>
+<li>水平持续施加 1 N 外力。</li>
+<li>使用 Newton 求解器。</li>
+<li>使用椭圆摩擦锥。</li>
+<li>timestep 为 0.002 秒。</li>
+</ul>
+<p>核心 XML 为</p>
+<pre class="xml"><code>&lt;option
+    cone=&quot;elliptic&quot;
+    impratio=&quot;1&quot;
+    timestep=&quot;.002&quot;
+    solver=&quot;Newton&quot;
+    tolerance=&quot;1e-12&quot;
+/&gt;
+
+&lt;default&gt;
+    &lt;geom
+        solimp=&quot;.9 .9 .001&quot;
+        friction=&quot;.5&quot;
+        solref=&quot;.02 1&quot;
+    /&gt;
+&lt;/default&gt;</code></pre>
+<p>根据这些参数可以计算</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>R</mi><mo>=</mo><mfrac><mrow><mn>1</mn><mo>−</mo><mn>0.9</mn></mrow><mn>0.9</mn></mfrac><mo>=</mo><mn>0.111111</mn></mrow><annotation encoding="application/x-tex">
+R=\frac{1-0.9}{0.9}=0.111111
+</annotation></semantics></math></p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>b</mi><mo>=</mo><mfrac><mn>2</mn><mrow><mn>0.9</mn><mo>×</mo><mn>0.02</mn></mrow></mfrac><mo>=</mo><mn>111.111</mn></mrow><annotation encoding="application/x-tex">
+b=\frac2{0.9\times0.02}=111.111
+</annotation></semantics></math></p>
+<p>所以理论预测的稳定滑动速度为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>v</mi><mo>=</mo><mfrac><mrow><mn>0.111111</mn><mo>×</mo><mn>1</mn></mrow><mn>111.111</mn></mfrac></mrow><annotation encoding="application/x-tex">
+v=\frac{0.111111\times1}{111.111}
+</annotation></semantics></math></p>
+<p>得到</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>v</mi><mo>=</mo><mn>0.001</mn><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">m</mi><mi mathvariant="normal">/</mi><mi mathvariant="normal">s</mi></mrow></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{v=0.001\ \mathrm{m/s}}
+</annotation></semantics></math></p>
+<p>即每秒滑动 1 mm。</p>
+<h3 id="实际-mujoco-运行结果">实际 MuJoCo 运行结果</h3>
+<p>我分别改变了 <code>impratio</code>，其他参数保持不变。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th style="text-align: right;">impratio</th>
+<th style="text-align: right;">实测切向 R</th>
+<th style="text-align: right;">实测摩擦力</th>
+<th style="text-align: right;">理论滑动速度</th>
+<th style="text-align: right;">实测滑动速度</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">0.111111</td>
+<td style="text-align: right;">-1 N</td>
+<td style="text-align: right;">1 mm/s</td>
+<td style="text-align: right;"><strong>1 mm/s</strong></td>
+</tr>
+<tr>
+<td style="text-align: right;">10</td>
+<td style="text-align: right;">0.011111</td>
+<td style="text-align: right;">-1 N</td>
+<td style="text-align: right;">0.1 mm/s</td>
+<td style="text-align: right;"><strong>0.1 mm/s</strong></td>
+</tr>
+<tr>
+<td style="text-align: right;">100</td>
+<td style="text-align: right;">0.001111</td>
+<td style="text-align: right;">-1 N</td>
+<td style="text-align: right;">0.01 mm/s</td>
+<td style="text-align: right;"><strong>0.01 mm/s</strong></td>
+</tr>
+</tbody>
+</table></div>
+<p>MuJoCo 3.3.7 和 4.2.0 在这个实验中的结果一致。</p>
+<pre class="text"><code>稳定滑动速度
+
+impratio = 1     ██████████████████████████████  1.00 mm/s
+
+impratio = 10    ███                             0.10 mm/s
+
+impratio = 100   ▎                               0.01 mm/s</code></pre>
+<p>这个结果说明了一个非常重要的事情。</p>
+<p><strong>即使求解器已经充分收敛，摩擦力已经精确抵消外力，物体依然可以持续滑动。</strong></p>
+<p>所以，单纯增加 Newton 求解器迭代次数，或者把 tolerance 调得更小，并不能消除这种模型本身允许的慢滑。</p>
+<hr />
+<h2 id="为什么机械夹爪抓瓶子的时候特别容易出现这个问题">8.1 为什么机械夹爪抓瓶子的时候特别容易出现这个问题</h2>
+<p>假设机械夹爪从两边夹住瓶子。</p>
+<pre class="text"><code>                ↑ 摩擦力
+         ┌───┐  │  ┌───┐
+         │   │┌───┐│   │
+         │ → ││   ││ ← │
+         │   ││瓶 ││   │
+         │   ││子 ││   │
+         │   │└───┘│   │
+         └───┘  │  └───┘
+                ↓
+                mg</code></pre>
+<p>瓶子依靠两边接触产生的摩擦力抵消重力。</p>
+<p>理论上只要</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>μ</mi><mo stretchy="false" form="prefix">(</mo><msub><mi>N</mi><mi>L</mi></msub><mo>+</mo><msub><mi>N</mi><mi>R</mi></msub><mo stretchy="false" form="postfix">)</mo><mo>≥</mo><mi>m</mi><mi>g</mi></mrow><annotation encoding="application/x-tex">
+\mu(N_L+N_R)\geq mg
+</annotation></semantics></math></p>
+<p>瓶子就可以保持静止，暂不考虑额外力矩和平衡条件。</p>
+<p>但在软约束模型中，即使满足这个条件，也可能出现持续慢滑。</p>
+<p>例如每秒下滑 1 mm。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th style="text-align: right;">抓取时间</th>
+<th style="text-align: right;">累计下滑距离</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">1 秒</td>
+<td style="text-align: right;">1 mm</td>
+</tr>
+<tr>
+<td style="text-align: right;">5 秒</td>
+<td style="text-align: right;">5 mm</td>
+</tr>
+<tr>
+<td style="text-align: right;">10 秒</td>
+<td style="text-align: right;">10 mm</td>
+</tr>
+<tr>
+<td style="text-align: right;">30 秒</td>
+<td style="text-align: right;">30 mm</td>
+</tr>
+</tbody>
+</table></div>
+<p>对于长时间抓取和搬运任务，这已经可能导致抓取失败。</p>
+<p>机器人仿真中类似的问题还有：</p>
+<ul>
+<li>双足机器人站立时脚底缓慢漂移。</li>
+<li>机械臂夹住物体后逐渐失去抓取位置。</li>
+<li>堆叠物体逐渐偏离初始位置。</li>
+<li>抽屉、门等带摩擦机构出现缓慢运动。</li>
+</ul>
+<hr />
+<h2 id="那为什么静动切换还可能发生振荡">8.2 那为什么静动切换还可能发生振荡</h2>
+<p>这里需要区分慢滑和振荡。</p>
+<p>慢滑是前面公式可以直接解释的稳定状态。</p>
+<p>振荡则意味着系统在多个状态之间重复切换。</p>
+<p>一种可能的过程如下。</p>
+<figure class="flow">
+<svg width="276pt" height="380pt" viewBox="0.00 0.00 275.50 380.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g class="graph" transform="scale(1 1) rotate(0) translate(4 376)">
+<title>
+G
+</title>
+<g class="node">
+<title>
+A
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M245,-372C245,-372 99,-372 99,-372 93,-372 87,-366 87,-360 87,-360 87,-348 87,-348 87,-342 93,-336 99,-336 99,-336 245,-336 245,-336 251,-336 257,-342 257,-348 257,-348 257,-360 257,-360 257,-366 251,-372 245,-372"/> <text text-anchor="middle" x="172" y="-350.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">当前接触处于近似黏着状态</text> </g> <g class="node">
+<title>
+B
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M189.5,-316C189.5,-316 56.5,-316 56.5,-316 50.5,-316 44.5,-310 44.5,-304 44.5,-304 44.5,-292 44.5,-292 44.5,-286 50.5,-280 56.5,-280 56.5,-280 189.5,-280 189.5,-280 195.5,-280 201.5,-286 201.5,-292 201.5,-292 201.5,-304 201.5,-304 201.5,-310 195.5,-316 189.5,-316"/> <text text-anchor="middle" x="123" y="-294.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">正则化允许少量速度误差</text> </g> <g class="edge">
+<title>
+A-&gt;B
+</title>
+<path fill="none" stroke="#478575" d="M156.5,-335.91C152.39,-331.38 147.88,-326.42 143.55,-321.64"/> <polygon fill="#478575" stroke="#478575" points="145.09,-319.7 138.57,-316.16 141.46,-322.99 145.09,-319.7"/> </g> <g class="node">
+<title>
+C
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M152,-260C152,-260 70,-260 70,-260 64,-260 58,-254 58,-248 58,-248 58,-236 58,-236 58,-230 64,-224 70,-224 70,-224 152,-224 152,-224 158,-224 164,-230 164,-236 164,-236 164,-248 164,-248 164,-254 158,-260 152,-260"/> <text text-anchor="middle" x="111" y="-238.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">接触点开始滑动</text> </g> <g class="edge">
+<title>
+B-&gt;C
+</title>
+<path fill="none" stroke="#478575" d="M119.2,-279.91C118.31,-275.88 117.33,-271.49 116.38,-267.21"/> <polygon fill="#478575" stroke="#478575" points="118.72,-266.46 114.81,-260.16 113.94,-267.52 118.72,-266.46"/> </g> <g class="node">
+<title>
+D
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M196,-204C196,-204 12,-204 12,-204 6,-204 0,-198 0,-192 0,-192 0,-180 0,-180 0,-174 6,-168 12,-168 12,-168 196,-168 196,-168 202,-168 208,-174 208,-180 208,-180 208,-192 208,-192 208,-198 202,-204 196,-204"/> <text text-anchor="middle" x="104" y="-182.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">接触位置、法向力或摩擦边界变化</text> </g> <g class="edge">
+<title>
+C-&gt;D
+</title>
+<path fill="none" stroke="#478575" d="M108.79,-223.91C108.26,-219.88 107.69,-215.49 107.14,-211.21"/> <polygon fill="#478575" stroke="#478575" points="109.55,-210.79 106.22,-204.16 104.69,-211.42 109.55,-210.79"/> </g> <g class="node">
+<title>
+E
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M173,-148C173,-148 53,-148 53,-148 47,-148 41,-142 41,-136 41,-136 41,-124 41,-124 41,-118 47,-112 53,-112 53,-112 173,-112 173,-112 179,-112 185,-118 185,-124 185,-124 185,-136 185,-136 185,-142 179,-148 173,-148"/> <text text-anchor="middle" x="113" y="-126.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">摩擦求解结果发生变化</text> </g> <g class="edge">
+<title>
+D-&gt;E
+</title>
+<path fill="none" stroke="#478575" d="M106.85,-167.91C107.52,-163.88 108.25,-159.49 108.97,-155.21"/> <polygon fill="#478575" stroke="#478575" points="111.41,-155.47 110.14,-148.16 106.57,-154.66 111.41,-155.47"/> </g> <g class="node">
+<title>
+F
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M191,-92C191,-92 45,-92 45,-92 39,-92 33,-86 33,-80 33,-80 33,-68 33,-68 33,-62 39,-56 45,-56 45,-56 191,-56 191,-56 197,-56 203,-62 203,-68 203,-68 203,-80 203,-80 203,-86 197,-92 191,-92"/> <text text-anchor="middle" x="118" y="-70.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">时间积分后速度减小或反向</text> </g> <g class="edge">
+<title>
+E-&gt;F
+</title>
+<path fill="none" stroke="#478575" d="M114.58,-111.91C114.96,-107.88 115.36,-103.49 115.76,-99.21"/> <polygon fill="#478575" stroke="#478575" points="118.21,-99.36 116.41,-92.16 113.33,-98.9 118.21,-99.36"/> </g> <g class="node">
+<title>
+G
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M255.5,-36C255.5,-36 84.5,-36 84.5,-36 78.5,-36 72.5,-30 72.5,-24 72.5,-24 72.5,-12 72.5,-12 72.5,-6 78.5,0 84.5,0 84.5,0 255.5,0 255.5,0 261.5,0 267.5,-6 267.5,-12 267.5,-12 267.5,-24 267.5,-24 267.5,-30 261.5,-36 255.5,-36"/> <text text-anchor="middle" x="170" y="-14.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">下一步重新进入另一种约束状态</text> </g> <g class="edge">
+<title>
+F-&gt;G
+</title>
+<path fill="none" stroke="#478575" d="M134.45,-55.91C138.91,-51.28 143.8,-46.2 148.49,-41.33"/> <polygon fill="#478575" stroke="#478575" points="150.38,-42.9 153.48,-36.16 146.86,-39.5 150.38,-42.9"/> </g> <g class="edge">
+<title>
+G-&gt;A
+</title>
+<path fill="none" stroke="#478575" d="M192.6,-36.34C198.7,-42.01 204.78,-48.74 209,-56 225.8,-84.89 227,-95.58 227,-129 227,-243 227,-243 227,-243 227,-276.64 223.5,-286.68 207,-316 204.2,-320.98 200.57,-325.81 196.73,-330.25"/> <polygon fill="#478575" stroke="#478575" points="194.71,-328.82 191.78,-335.63 198.32,-332.13 194.71,-328.82"/> </g> </g>
+</svg>
+</figure>
+<p>造成振荡的因素还可能包括：</p>
+<ul>
+<li>时间步长太大。</li>
+<li>接触刚度太高。</li>
+<li>接触点集合不断变化。</li>
+<li>法向支持力快速变化。</li>
+<li>摩擦锥内部与边界之间切换。</li>
+<li>多个接触约束互相耦合。</li>
+<li>求解器没有充分收敛。</li>
+</ul>
+<p>单一、持续接触的线性摩擦模型甚至可以稳定地收敛到慢滑速度，完全不振荡。</p>
+<p>所以我认为你对第一个问题的理解可以进一步精确为：</p>
+<blockquote>
+<p>MuJoCo 的正则化软接触模型改变了理想的静摩擦关系，能够产生非零稳定滑移；在静动切换、多点接触和离散积分共同作用下，还可能产生抖动或不稳定。</p>
+</blockquote>
+<p>本次实验直接验证的是前半部分，尚未针对某个具体机器人场景复现后半部分。</p>
+<hr />
+<h1 id="s9">九、第二个问题——PD 控制、限幅、雅可比为零后振荡</h1>
+<p>这个问题其实非常有意思，而且和机器人仿真的控制频率、执行器配置以及数值积分方式都有关系。</p>
+<p>先从 PD 控制开始。</p>
+<h2 id="什么是-pd-控制">9.1 什么是 PD 控制</h2>
+<p>假设一个机械臂关节当前角度为 0°，我们希望它旋转到 90°。</p>
+<p>电机需要输出多大的力矩？</p>
+<p>最简单的方法是根据当前位置误差来决定。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>τ</mi><mo>=</mo><msub><mi>K</mi><mi>p</mi></msub><mo stretchy="false" form="prefix">(</mo><msub><mi>q</mi><mrow><mi mathvariant="normal">t</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">g</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">t</mi></mrow></msub><mo>−</mo><mi>q</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">
+\tau=K_p(q_{\mathrm{target}}-q)
+</annotation></semantics></math></p>
+<p>这叫 P 控制，比例控制（Proportional Control）。</p>
+<p>离目标越远，电机输出越大。</p>
+<p>但这里存在一个问题。</p>
+<p>机器人到达目标位置时，可能已经具有很大的速度，因此会冲过目标位置。</p>
+<p>所以我们还需要加入速度反馈。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>τ</mi><mo>=</mo><msub><mi>K</mi><mi>p</mi></msub><mo stretchy="false" form="prefix">(</mo><msub><mi>q</mi><mrow><mi mathvariant="normal">t</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">g</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">t</mi></mrow></msub><mo>−</mo><mi>q</mi><mo stretchy="false" form="postfix">)</mo><mo>+</mo><msub><mi>K</mi><mi>d</mi></msub><mo stretchy="false" form="prefix">(</mo><msub><mi>v</mi><mrow><mi mathvariant="normal">t</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">g</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">t</mi></mrow></msub><mo>−</mo><mi>v</mi><mo stretchy="false" form="postfix">)</mo></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+\tau=
+K_p(q_{\mathrm{target}}-q)
++
+K_d(v_{\mathrm{target}}-v)
+}
+</annotation></semantics></math></p>
+<p>这就是 PD 控制。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th>参数</th>
+<th>名称</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>K</mi><mi>p</mi></msub><annotation encoding="application/x-tex">K_p</annotation></semantics></math></td>
+<td>比例增益</td>
+<td>根据位置误差拉回目标</td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>K</mi><mi>d</mi></msub><annotation encoding="application/x-tex">K_d</annotation></semantics></math></td>
+<td>微分增益</td>
+<td>根据速度误差抑制运动</td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>q</mi><mrow><mi mathvariant="normal">t</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">g</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">t</mi></mrow></msub><annotation encoding="application/x-tex">q_{\mathrm{target}}</annotation></semantics></math></td>
+<td>目标位置</td>
+<td>希望关节到哪里</td>
+</tr>
+<tr>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>v</mi><mrow><mi mathvariant="normal">t</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">g</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">t</mi></mrow></msub><annotation encoding="application/x-tex">v_{\mathrm{target}}</annotation></semantics></math></td>
+<td>目标速度</td>
+<td>希望关节运动多快</td>
+</tr>
+</tbody>
+</table></div>
+<p>如果目标位置和目标速度都是零，那么公式简化成</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>τ</mi><mo>=</mo><mi>−</mi><msub><mi>K</mi><mi>p</mi></msub><mi>q</mi><mo>−</mo><msub><mi>K</mi><mi>d</mi></msub><mi>v</mi></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+\tau=-K_pq-K_dv
+}
+</annotation></semantics></math></p>
+<p>有没有发现它和前面的弹簧阻尼公式很像？</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>F</mi><mo>=</mo><mi>−</mi><mi>k</mi><mi>x</mi><mo>−</mo><mi>b</mi><mi>v</mi></mrow><annotation encoding="application/x-tex">
+F=-kx-bv
+</annotation></semantics></math></p>
+<p>两者的数学结构是相同的。</p>
+<p>PD 控制可以理解成一个由软件实现的虚拟弹簧和阻尼器。</p>
+<hr />
+<h2 id="为什么需要力矩限幅">9.2 为什么需要力矩限幅</h2>
+<p>假设一个电机最大只能输出 10 Nm 的力矩。</p>
+<p>现在 PD 控制器要求输出 100 Nm。</p>
+<p>现实电机做不到，所以仿真中也应该限制它。</p>
+<p>这种操作叫作饱和（Saturation）或者限幅（Clipping）。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>τ</mi><mo>=</mo><mrow><mi mathvariant="normal">clip</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>−</mi><msub><mi>K</mi><mi>p</mi></msub><mi>q</mi><mo>−</mo><msub><mi>K</mi><mi>d</mi></msub><mi>v</mi><mo>,</mo><mi>−</mi><mn>10</mn><mo>,</mo><mn>10</mn><mo stretchy="false" form="postfix">)</mo></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+\tau=
+\operatorname{clip}
+(-K_pq-K_dv,-10,10)
+}
+</annotation></semantics></math></p>
+<p>其中</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">clip</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo>,</mo><mi>−</mi><mn>10</mn><mo>,</mo><mn>10</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mo stretchy="true" form="prefix">{</mo><mtable><mtr><mtd columnalign="left" style="text-align: left"><mi>−</mi><mn>10</mn></mtd><mtd columnalign="left" style="text-align: left"><mi>x</mi><mo>&lt;</mo><mi>−</mi><mn>10</mn></mtd></mtr><mtr><mtd columnalign="left" style="text-align: left"><mi>x</mi></mtd><mtd columnalign="left" style="text-align: left"><mi>−</mi><mn>10</mn><mo>≤</mo><mi>x</mi><mo>≤</mo><mn>10</mn></mtd></mtr><mtr><mtd columnalign="left" style="text-align: left"><mn>10</mn></mtd><mtd columnalign="left" style="text-align: left"><mi>x</mi><mo>&gt;</mo><mn>10</mn></mtd></mtr></mtable></mrow></mrow><annotation encoding="application/x-tex">
+\operatorname{clip}(x,-10,10)=
+\begin{cases}
+-10&amp;x&lt;-10\\
+x&amp;-10\leq x\leq10\\
+10&amp;x&gt;10
+\end{cases}
+</annotation></semantics></math></p>
+<p>例如：</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th style="text-align: right;">PD 原始输出</th>
+<th style="text-align: right;">限幅后实际输出</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">-100</td>
+<td style="text-align: right;">-10</td>
+</tr>
+<tr>
+<td style="text-align: right;">-20</td>
+<td style="text-align: right;">-10</td>
+</tr>
+<tr>
+<td style="text-align: right;">-5</td>
+<td style="text-align: right;">-5</td>
+</tr>
+<tr>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td style="text-align: right;">5</td>
+<td style="text-align: right;">5</td>
+</tr>
+<tr>
+<td style="text-align: right;">20</td>
+<td style="text-align: right;">10</td>
+</tr>
+<tr>
+<td style="text-align: right;">100</td>
+<td style="text-align: right;">10</td>
+</tr>
+</tbody>
+</table></div>
+<p>MuJoCo 中可以通过这样的执行器配置实现。</p>
+<pre class="xml"><code>&lt;actuator&gt;
+    &lt;position
+        joint=&quot;joint1&quot;
+        kp=&quot;100&quot;
+        kv=&quot;300&quot;
+        forcerange=&quot;-10 10&quot;
+    /&gt;
+&lt;/actuator&gt;</code></pre>
+<p>这里还需要区分两个参数。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th>参数</th>
+<th>限制对象</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ctrlrange</code></td>
+<td>输入控制指令，例如目标位置</td>
+</tr>
+<tr>
+<td><code>forcerange</code></td>
+<td>执行器计算出来的输出力或力矩</td>
+</tr>
+<tr>
+<td><code>actuatorfrcrange</code></td>
+<td>关节层面合成后的执行器广义力</td>
+</tr>
+</tbody>
+</table></div>
+<p>你提到的雅可比变成零的问题，尤其需要关注输出力限幅。</p>
+<p>官方资料：<a href="https://mujoco.readthedocs.io/en/stable/XMLreference.html#actuator-position">MuJoCo — Actuator position</a></p>
+<hr />
+<h1 id="s10">十、为什么限幅之后雅可比会变成零</h1>
+<p>为了便于理解，先忽略位置控制，只看速度阻尼项。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>F</mi><mo>=</mo><mi>−</mi><msub><mi>K</mi><mi>d</mi></msub><mi>v</mi></mrow><annotation encoding="application/x-tex">
+F=-K_dv
+</annotation></semantics></math></p>
+<p>假设</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>K</mi><mi>d</mi></msub><mo>=</mo><mn>300</mn></mrow><annotation encoding="application/x-tex">
+K_d=300
+</annotation></semantics></math></p>
+<p>那么</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>F</mi><mo>=</mo><mi>−</mi><mn>300</mn><mi>v</mi></mrow><annotation encoding="application/x-tex">
+F=-300v
+</annotation></semantics></math></p>
+<p>如果没有限幅，力与速度的关系是一条直线。</p>
+<pre class="text"><code>力 F
+ ↑
+ │\
+ │ \
+ │  \
+ │   \
+─┼────\────────────→ 速度 v
+ │     \
+ │      \
+ │       \</code></pre>
+<p>对速度求导</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mfrac><mrow><mi>∂</mi><mi>F</mi></mrow><mrow><mi>∂</mi><mi>v</mi></mrow></mfrac><mo>=</mo><mi>−</mi><mn>300</mn></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+\frac{\partial F}{\partial v}=-300
+}
+</annotation></semantics></math></p>
+<p>这表示速度每增加 0.01 m/s，阻尼力就会变化 -3 N。</p>
+<p>现在加入限幅</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>F</mi><mo>=</mo><mrow><mi mathvariant="normal">clip</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mn>300</mn><mi>v</mi><mo>,</mo><mi>−</mi><mn>10</mn><mo>,</mo><mn>10</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">
+F=\operatorname{clip}(-300v,-10,10)
+</annotation></semantics></math></p>
+<p>得到下面的函数。</p>
+<pre class="text"><code>力 F
+
++10 N ───────────●
+                  \
+                   \
+                    \
+   0 ────────────────●────────────────→ 速度 v
+                      \
+                       \
+                        \
+-10 N                    ●────────────
+
+              -0.0333    0.0333</code></pre>
+<p>它分成三个区域。</p>
+<h3 id="左侧饱和区域">左侧饱和区域</h3>
+<p>速度为 -0.1 m/s。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>F</mi><mo>=</mo><mrow><mi mathvariant="normal">clip</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>30</mn><mo>,</mo><mi>−</mi><mn>10</mn><mo>,</mo><mn>10</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>10</mn></mrow><annotation encoding="application/x-tex">
+F=\operatorname{clip}(30,-10,10)=10
+</annotation></semantics></math></p>
+<p>速度变成 -0.2 m/s。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>F</mi><mo>=</mo><mrow><mi mathvariant="normal">clip</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>60</mn><mo>,</mo><mi>−</mi><mn>10</mn><mo>,</mo><mn>10</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>10</mn></mrow><annotation encoding="application/x-tex">
+F=\operatorname{clip}(60,-10,10)=10
+</annotation></semantics></math></p>
+<p>虽然速度变了，但实际输出力完全没有变化。</p>
+<p>所以</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mfrac><mrow><mi>∂</mi><mi>F</mi></mrow><mrow><mi>∂</mi><mi>v</mi></mrow></mfrac><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">
+\frac{\partial F}{\partial v}=0
+</annotation></semantics></math></p>
+<h3 id="中间线性区域">中间线性区域</h3>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>F</mi><mo>=</mo><mi>−</mi><mn>300</mn><mi>v</mi></mrow><annotation encoding="application/x-tex">
+F=-300v
+</annotation></semantics></math></p>
+<p>因此</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mfrac><mrow><mi>∂</mi><mi>F</mi></mrow><mrow><mi>∂</mi><mi>v</mi></mrow></mfrac><mo>=</mo><mi>−</mi><mn>300</mn></mrow><annotation encoding="application/x-tex">
+\frac{\partial F}{\partial v}=-300
+</annotation></semantics></math></p>
+<h3 id="右侧饱和区域">右侧饱和区域</h3>
+<p>同样</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mfrac><mrow><mi>∂</mi><mi>F</mi></mrow><mrow><mi>∂</mi><mi>v</mi></mrow></mfrac><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">
+\frac{\partial F}{\partial v}=0
+</annotation></semantics></math></p>
+<p>最终得到</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>D</mi><mo>=</mo><mfrac><mrow><mi>∂</mi><mi>F</mi></mrow><mrow><mi>∂</mi><mi>v</mi></mrow></mfrac><mo>=</mo><mrow><mo stretchy="true" form="prefix">{</mo><mtable><mtr><mtd columnalign="left" style="text-align: left"><mn>0</mn></mtd><mtd columnalign="left" style="text-align: left"><mi>v</mi><mo>&lt;</mo><mi>−</mi><mn>0.0333</mn></mtd></mtr><mtr><mtd columnalign="left" style="text-align: left"><mi>−</mi><mn>300</mn></mtd><mtd columnalign="left" style="text-align: left"><mi>−</mi><mn>0.0333</mn><mo>&lt;</mo><mi>v</mi><mo>&lt;</mo><mn>0.0333</mn></mtd></mtr><mtr><mtd columnalign="left" style="text-align: left"><mn>0</mn></mtd><mtd columnalign="left" style="text-align: left"><mi>v</mi><mo>&gt;</mo><mn>0.0333</mn></mtd></mtr></mtable></mrow></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+D=\frac{\partial F}{\partial v}
+=
+\begin{cases}
+0&amp;v&lt;-0.0333\\
+-300&amp;-0.0333&lt;v&lt;0.0333\\
+0&amp;v&gt;0.0333
+\end{cases}
+}
+</annotation></semantics></math></p>
+<p>在两个精确的折点处，经典导数不存在，实现中需要选择处理方式。</p>
+<p>它的导数图像为</p>
+<pre class="text"><code>力对速度的导数 D
+
+    0 ───────────┐            ┌──────────
+                 │            │
+                 │            │
+ -300            └────────────┘
+                 ↑            ↑
+              -0.0333      0.0333
+
+                   速度 v →</code></pre>
+<p>这就是你说的<strong>雅可比为零</strong>。</p>
+<p>更准确地说，受到范围限制的是执行器输出力。由于输出力在饱和区域内变成常数，导致它对速度的局部导数变成零。</p>
+<p>那么问题来了。</p>
+<p><strong>导数为零本身完全符合数学定义，为什么会导致物理仿真振荡？</strong></p>
+<p>答案在数值积分器里面。</p>
+<hr />
+<h1 id="s11">十一、显式积分和隐式积分到底有什么区别</h1>
+<p>这是理解第二个问题最重要的一节。</p>
+<h2 id="显式积分">11.1 显式积分</h2>
+<p>假设有一个 1 kg 的物体，只受到阻尼力。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>F</mi><mo>=</mo><mi>−</mi><mi>b</mi><mi>v</mi></mrow><annotation encoding="application/x-tex">
+F=-bv
+</annotation></semantics></math></p>
+<p>牛顿第二定律为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>m</mi><mi>a</mi><mo>=</mo><mi>−</mi><mi>b</mi><mi>v</mi></mrow><annotation encoding="application/x-tex">
+ma=-bv
+</annotation></semantics></math></p>
+<p>因此</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>=</mo><mi>−</mi><mfrac><mi>b</mi><mi>m</mi></mfrac><mi>v</mi></mrow><annotation encoding="application/x-tex">
+a=-\frac bm v
+</annotation></semantics></math></p>
+<p>使用当前时刻的加速度更新速度</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>=</mo><msub><mi>v</mi><mi>t</mi></msub><mo>+</mo><mi>h</mi><msub><mi>a</mi><mi>t</mi></msub></mrow><annotation encoding="application/x-tex">
+v_{t+1}=v_t+h a_t
+</annotation></semantics></math></p>
+<p>代入</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>=</mo><msub><mi>v</mi><mi>t</mi></msub><mo>−</mo><mi>h</mi><mfrac><mi>b</mi><mi>m</mi></mfrac><msub><mi>v</mi><mi>t</mi></msub></mrow><annotation encoding="application/x-tex">
+v_{t+1}=v_t-h\frac bm v_t
+</annotation></semantics></math></p>
+<p>整理后得到</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>=</mo><mrow><mo stretchy="true" form="prefix">(</mo><mn>1</mn><mo>−</mo><mfrac><mrow><mi>h</mi><mi>b</mi></mrow><mi>m</mi></mfrac><mo stretchy="true" form="postfix">)</mo></mrow><msub><mi>v</mi><mi>t</mi></msub></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+v_{t+1}=
+\left(1-\frac{hb}{m}\right)v_t
+}
+</annotation></semantics></math></p>
+<p>我们定义一个数字</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>λ</mi><mo>=</mo><mfrac><mrow><mi>h</mi><mi>b</mi></mrow><mi>m</mi></mfrac></mrow><annotation encoding="application/x-tex">
+\lambda=\frac{hb}{m}
+</annotation></semantics></math></p>
+<p>这个数字反映了当前时间步长相对于阻尼作用速度有多大。</p>
+<p>于是</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>−</mo><mi>λ</mi><mo stretchy="false" form="postfix">)</mo><msub><mi>v</mi><mi>t</mi></msub></mrow><annotation encoding="application/x-tex">
+v_{t+1}=(1-\lambda)v_t
+</annotation></semantics></math></p>
+<p>看看不同情况下会发生什么。</p>
+<p>假设初始速度为 1。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th style="text-align: right;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>λ</mi><annotation encoding="application/x-tex">\lambda</annotation></semantics></math></th>
+<th style="text-align: right;">第一步</th>
+<th style="text-align: right;">第二步</th>
+<th style="text-align: right;">第三步</th>
+<th style="text-align: right;">第四步</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">0.5</td>
+<td style="text-align: right;">0.5</td>
+<td style="text-align: right;">0.25</td>
+<td style="text-align: right;">0.125</td>
+<td style="text-align: right;">0.0625</td>
+<td>平稳收敛</td>
+</tr>
+<tr>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0</td>
+<td>一步停止</td>
+</tr>
+<tr>
+<td style="text-align: right;">1.5</td>
+<td style="text-align: right;">-0.5</td>
+<td style="text-align: right;">0.25</td>
+<td style="text-align: right;">-0.125</td>
+<td style="text-align: right;">0.0625</td>
+<td>振荡收敛</td>
+</tr>
+<tr>
+<td style="text-align: right;">2</td>
+<td style="text-align: right;">-1</td>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">-1</td>
+<td style="text-align: right;">1</td>
+<td>持续振荡</td>
+</tr>
+<tr>
+<td style="text-align: right;">3</td>
+<td style="text-align: right;">-2</td>
+<td style="text-align: right;">4</td>
+<td style="text-align: right;">-8</td>
+<td style="text-align: right;">16</td>
+<td>振荡发散</td>
+</tr>
+</tbody>
+</table></div>
+<p>请特别注意这一点。</p>
+<p>在现实中，一个物体只受到阻尼作用，通常应该越来越慢。</p>
+<p>但在数值仿真中，时间步长过大时，阻尼居然可以导致速度越来越快。</p>
+<p>原因是仿真器在当前时刻计算了一次阻尼力，然后将它用于整个时间步。</p>
+<p>即使物体在时间步中间已经停止，原来的阻尼力仍然可能继续作用，把物体推向反方向。</p>
+<p>因此对于这个单自由度纯阻尼模型，显式更新的稳定条件是</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mn>0</mn><mo>&lt;</mo><mfrac><mrow><mi>h</mi><mi>b</mi></mrow><mi>m</mi></mfrac><mo>&lt;</mo><mn>2</mn></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+0&lt;\frac{hb}{m}&lt;2
+}
+</annotation></semantics></math></p>
+<p>这也是高增益控制器容易在大 timestep 下爆炸的原因之一。</p>
+<hr />
+<h2 id="隐式积分">11.2 隐式积分</h2>
+<p>显式积分使用当前速度计算阻尼。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>F</mi><mi>t</mi></msub><mo>=</mo><mi>−</mi><mi>b</mi><msub><mi>v</mi><mi>t</mi></msub></mrow><annotation encoding="application/x-tex">
+F_t=-bv_t
+</annotation></semantics></math></p>
+<p>隐式积分则尝试使用下一时刻的速度。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>F</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>=</mo><mi>−</mi><mi>b</mi><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub></mrow><annotation encoding="application/x-tex">
+F_{t+1}=-bv_{t+1}
+</annotation></semantics></math></p>
+<p>因此</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>=</mo><msub><mi>v</mi><mi>t</mi></msub><mo>−</mo><mi>h</mi><mfrac><mi>b</mi><mi>m</mi></mfrac><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub></mrow><annotation encoding="application/x-tex">
+v_{t+1}=v_t-h\frac bm v_{t+1}
+</annotation></semantics></math></p>
+<p>把未知的下一时刻速度全部放到左边。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mo stretchy="true" form="prefix">(</mo><mn>1</mn><mo>+</mo><mfrac><mrow><mi>h</mi><mi>b</mi></mrow><mi>m</mi></mfrac><mo stretchy="true" form="postfix">)</mo></mrow><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>=</mo><msub><mi>v</mi><mi>t</mi></msub></mrow><annotation encoding="application/x-tex">
+\left(1+\frac{hb}{m}\right)v_{t+1}=v_t
+</annotation></semantics></math></p>
+<p>得到</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>=</mo><mfrac><mn>1</mn><mrow><mn>1</mn><mo>+</mo><mfrac><mrow><mi>h</mi><mi>b</mi></mrow><mi>m</mi></mfrac></mrow></mfrac><msub><mi>v</mi><mi>t</mi></msub></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+v_{t+1}=
+\frac{1}{1+\frac{hb}{m}}v_t
+}
+</annotation></semantics></math></p>
+<p>再看看刚才的例子。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th style="text-align: right;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>λ</mi><annotation encoding="application/x-tex">\lambda</annotation></semantics></math></th>
+<th style="text-align: right;">显式积分速度倍率</th>
+<th style="text-align: right;">隐式积分速度倍率</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">0.5</td>
+<td style="text-align: right;">0.5</td>
+<td style="text-align: right;">0.667</td>
+</tr>
+<tr>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0.5</td>
+</tr>
+<tr>
+<td style="text-align: right;">1.5</td>
+<td style="text-align: right;">-0.5</td>
+<td style="text-align: right;">0.4</td>
+</tr>
+<tr>
+<td style="text-align: right;">2</td>
+<td style="text-align: right;">-1</td>
+<td style="text-align: right;">0.333</td>
+</tr>
+<tr>
+<td style="text-align: right;">3</td>
+<td style="text-align: right;">-2</td>
+<td style="text-align: right;">0.25</td>
+</tr>
+<tr>
+<td style="text-align: right;">10</td>
+<td style="text-align: right;">-9</td>
+<td style="text-align: right;">0.091</td>
+</tr>
+<tr>
+<td style="text-align: right;">100</td>
+<td style="text-align: right;">-99</td>
+<td style="text-align: right;">0.0099</td>
+</tr>
+</tbody>
+</table></div>
+<p>在这个简单的线性阻尼系统中，即使时间步长很大，隐式积分依然能够保持速度衰减。</p>
+<p>所以机器人仿真中，隐式积分对于高阻尼系统非常有用。</p>
+<hr />
+<h2 id="mujoco-如何实现隐式积分">11.3 MuJoCo 如何实现隐式积分</h2>
+<p>真实机器人动力学比上面的线性阻尼复杂得多。</p>
+<p>力可能取决于：</p>
+<ul>
+<li>当前速度。</li>
+<li>关节位置。</li>
+<li>执行器状态。</li>
+<li>非线性传动。</li>
+<li>限幅。</li>
+<li>其他动力学因素。</li>
+</ul>
+<p>我们可以用一个函数统一表示速度相关的力。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>F</mi><mo>=</mo><mi>F</mi><mo stretchy="false" form="prefix">(</mo><mi>v</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">
+F=F(v)
+</annotation></semantics></math></p>
+<p>理想的隐式更新需要求解</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>=</mo><msub><mi>v</mi><mi>t</mi></msub><mo>+</mo><mi>h</mi><msup><mi>M</mi><mrow><mi>−</mi><mn>1</mn></mrow></msup><mi>F</mi><mo stretchy="false" form="prefix">(</mo><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">
+v_{t+1}=v_t+hM^{-1}F(v_{t+1})
+</annotation></semantics></math></p>
+<p>困难在于，右边也包含未知的 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><annotation encoding="application/x-tex">v_{t+1}</annotation></semantics></math>。</p>
+<p>所以 MuJoCo 使用局部线性化来近似下一时刻的力。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>F</mi><mo stretchy="false" form="prefix">(</mo><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo stretchy="false" form="postfix">)</mo><mo>≈</mo><mi>F</mi><mo stretchy="false" form="prefix">(</mo><msub><mi>v</mi><mi>t</mi></msub><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mfrac><mrow><mi>∂</mi><mi>F</mi></mrow><mrow><mi>∂</mi><mi>v</mi></mrow></mfrac><mo stretchy="false" form="prefix">(</mo><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>−</mo><msub><mi>v</mi><mi>t</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">
+F(v_{t+1})
+\approx
+F(v_t)+
+\frac{\partial F}{\partial v}(v_{t+1}-v_t)
+</annotation></semantics></math></p>
+<p>这就是一阶泰勒展开。</p>
+<p>可以把它理解成：</p>
+<blockquote>
+<p>已知当前的力和当前的斜率，先用一条直线预测下一时刻的力。</p>
+</blockquote>
+<p>定义</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mfrac><mrow><mi>∂</mi><mi>F</mi></mrow><mrow><mi>∂</mi><mi>v</mi></mrow></mfrac></mrow><annotation encoding="application/x-tex">
+D=\frac{\partial F}{\partial v}
+</annotation></semantics></math></p>
+<p>那么</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>F</mi><mo stretchy="false" form="prefix">(</mo><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo stretchy="false" form="postfix">)</mo><mo>≈</mo><mi>F</mi><mo stretchy="false" form="prefix">(</mo><msub><mi>v</mi><mi>t</mi></msub><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mi>D</mi><mi mathvariant="normal">Δ</mi><mi>v</mi></mrow><annotation encoding="application/x-tex">
+F(v_{t+1})\approx F(v_t)+D\Delta v
+</annotation></semantics></math></p>
+<p>整理后，得到 MuJoCo 隐式速度更新的重要公式。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>=</mo><msub><mi>v</mi><mi>t</mi></msub><mo>+</mo><mi>h</mi><mo stretchy="false" form="prefix">(</mo><mi>M</mi><mo>−</mo><mi>h</mi><mi>D</mi><msup><mo stretchy="false" form="postfix">)</mo><mrow><mi>−</mi><mn>1</mn></mrow></msup><mi>M</mi><msub><mi>a</mi><mi>t</mi></msub></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+v_{t+1}
+=
+v_t+h(M-hD)^{-1}M a_t
+}
+</annotation></semantics></math></p>
+<p>这里的 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>D</mi><annotation encoding="application/x-tex">D</annotation></semantics></math> 是积分器纳入的速度相关力导数，具体包含哪些部分取决于积分器和版本。</p>
+<p>对一个单自由度物体来说，可以简化为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>=</mo><msub><mi>v</mi><mi>t</mi></msub><mo>+</mo><mfrac><mrow><mi>h</mi><msub><mi>F</mi><mi>t</mi></msub></mrow><mrow><mi>m</mi><mo>−</mo><mi>h</mi><mi>D</mi></mrow></mfrac></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+v_{t+1}=v_t+\frac{hF_t}{m-hD}
+}
+</annotation></semantics></math></p>
+<p>现在你应该能看出问题了。</p>
+<h3 id="正常阻尼区域">正常阻尼区域</h3>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mi>−</mi><mn>300</mn></mrow><annotation encoding="application/x-tex">
+D=-300
+</annotation></semantics></math></p>
+<p>因此</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>m</mi><mo>−</mo><mi>h</mi><mi>D</mi><mo>=</mo><mi>m</mi><mo>+</mo><mn>300</mn><mi>h</mi></mrow><annotation encoding="application/x-tex">
+m-hD=m+300h
+</annotation></semantics></math></p>
+<p>它会减小速度更新幅度，从而提高稳定性。</p>
+<h3 id="饱和区域">饱和区域</h3>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">
+D=0
+</annotation></semantics></math></p>
+<p>因此</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>=</mo><msub><mi>v</mi><mi>t</mi></msub><mo>+</mo><mfrac><mrow><mi>h</mi><msub><mi>F</mi><mi>t</mi></msub></mrow><mi>m</mi></mfrac></mrow><annotation encoding="application/x-tex">
+v_{t+1}=v_t+\frac{hF_t}{m}
+</annotation></semantics></math></p>
+<p>在这个简单模型中，隐式更新退化成了显式更新。</p>
+<p><strong>执行器仍然输出很大的阻尼方向力，但积分器看不到这部分力随速度变化的趋势。</strong></p>
+<p>官方资料：<a href="https://mujoco.readthedocs.io/en/stable/computation/#numerical-integration">MuJoCo — Numerical integration</a></p>
+<hr />
+<h1 id="s12">十二、完整复现你说的两端振荡</h1>
+<p>现在我们构造一个具体例子。</p>
+<p>假设：</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th>参数</th>
+<th style="text-align: right;">数值</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>质量 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>m</mi><annotation encoding="application/x-tex">m</annotation></semantics></math></td>
+<td style="text-align: right;">1 kg</td>
+</tr>
+<tr>
+<td>位置增益 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>K</mi><mi>p</mi></msub><annotation encoding="application/x-tex">K_p</annotation></semantics></math></td>
+<td style="text-align: right;">100</td>
+</tr>
+<tr>
+<td>速度增益 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>K</mi><mi>d</mi></msub><annotation encoding="application/x-tex">K_d</annotation></semantics></math></td>
+<td style="text-align: right;">300</td>
+</tr>
+<tr>
+<td>最大输出力</td>
+<td style="text-align: right;">10 N</td>
+</tr>
+<tr>
+<td>最小输出力</td>
+<td style="text-align: right;">-10 N</td>
+</tr>
+<tr>
+<td>timestep</td>
+<td style="text-align: right;">0.01 s</td>
+</tr>
+<tr>
+<td>初始位置</td>
+<td style="text-align: right;">-0.00025 m</td>
+</tr>
+<tr>
+<td>初始速度</td>
+<td style="text-align: right;">0.05 m/s</td>
+</tr>
+<tr>
+<td>目标位置</td>
+<td style="text-align: right;">0</td>
+</tr>
+</tbody>
+</table></div>
+<p>为了便于计算，我使用了一个直线关节，旋转关节可以把质量替换为等效转动惯量，把力替换为力矩。</p>
+<p>控制公式为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>F</mi><mo>=</mo><mrow><mi mathvariant="normal">clip</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mn>100</mn><mi>x</mi><mo>−</mo><mn>300</mn><mi>v</mi><mo>,</mo><mi>−</mi><mn>10</mn><mo>,</mo><mn>10</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">
+F=\operatorname{clip}(-100x-300v,-10,10)
+</annotation></semantics></math></p>
+<h2 id="第一步">第一步</h2>
+<p>当前</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>=</mo><mi>−</mi><mn>0.00025</mn></mrow><annotation encoding="application/x-tex">
+x=-0.00025
+</annotation></semantics></math></p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>v</mi><mo>=</mo><mn>0.05</mn></mrow><annotation encoding="application/x-tex">
+v=0.05
+</annotation></semantics></math></p>
+<p>PD 原始输出为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>F</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">w</mi></mrow></msub><mo>=</mo><mi>−</mi><mn>100</mn><mo>×</mo><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mn>0.00025</mn><mo stretchy="false" form="postfix">)</mo><mo>−</mo><mn>300</mn><mo>×</mo><mn>0.05</mn></mrow><annotation encoding="application/x-tex">
+F_{\mathrm{raw}}
+=-100\times(-0.00025)-300\times0.05
+</annotation></semantics></math></p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>F</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">w</mi></mrow></msub><mo>=</mo><mn>0.025</mn><mo>−</mo><mn>15</mn><mo>=</mo><mi>−</mi><mn>14.975</mn></mrow><annotation encoding="application/x-tex">
+F_{\mathrm{raw}}=0.025-15=-14.975
+</annotation></semantics></math></p>
+<p>限幅之后</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>F</mi><mo>=</mo><mi>−</mi><mn>10</mn></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{F=-10}
+</annotation></semantics></math></p>
+<p>由于已经处于饱和区域</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">
+D=0
+</annotation></semantics></math></p>
+<p>因此</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>v</mi><mn>1</mn></msub><mo>=</mo><mn>0.05</mn><mo>+</mo><mn>0.01</mn><mo>×</mo><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mn>10</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">
+v_1=0.05+0.01\times(-10)
+</annotation></semantics></math></p>
+<p>得到</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msub><mi>v</mi><mn>1</mn></msub><mo>=</mo><mi>−</mi><mn>0.05</mn></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{v_1=-0.05}
+</annotation></semantics></math></p>
+<p>物体直接从向右运动变成了向左运动。</p>
+<p>位置更新为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>x</mi><mn>1</mn></msub><mo>=</mo><mi>−</mi><mn>0.00025</mn><mo>+</mo><mn>0.01</mn><mo>×</mo><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mn>0.05</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">
+x_1=-0.00025+0.01\times(-0.05)
+</annotation></semantics></math></p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>x</mi><mn>1</mn></msub><mo>=</mo><mi>−</mi><mn>0.00075</mn></mrow><annotation encoding="application/x-tex">
+x_1=-0.00075
+</annotation></semantics></math></p>
+<hr />
+<h2 id="第二步">第二步</h2>
+<p>当前</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>=</mo><mi>−</mi><mn>0.00075</mn></mrow><annotation encoding="application/x-tex">
+x=-0.00075
+</annotation></semantics></math></p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>v</mi><mo>=</mo><mi>−</mi><mn>0.05</mn></mrow><annotation encoding="application/x-tex">
+v=-0.05
+</annotation></semantics></math></p>
+<p>PD 原始输出为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>F</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">w</mi></mrow></msub><mo>=</mo><mi>−</mi><mn>100</mn><mo>×</mo><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mn>0.00075</mn><mo stretchy="false" form="postfix">)</mo><mo>−</mo><mn>300</mn><mo>×</mo><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mn>0.05</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">
+F_{\mathrm{raw}}
+=-100\times(-0.00075)-300\times(-0.05)
+</annotation></semantics></math></p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>F</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">w</mi></mrow></msub><mo>=</mo><mn>15.075</mn></mrow><annotation encoding="application/x-tex">
+F_{\mathrm{raw}}=15.075
+</annotation></semantics></math></p>
+<p>限幅之后</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>F</mi><mo>=</mo><mn>10</mn></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{F=10}
+</annotation></semantics></math></p>
+<p>依然位于饱和区域，所以</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">
+D=0
+</annotation></semantics></math></p>
+<p>于是</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>v</mi><mn>2</mn></msub><mo>=</mo><mi>−</mi><mn>0.05</mn><mo>+</mo><mn>0.01</mn><mo>×</mo><mn>10</mn></mrow><annotation encoding="application/x-tex">
+v_2=-0.05+0.01\times10
+</annotation></semantics></math></p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msub><mi>v</mi><mn>2</mn></msub><mo>=</mo><mn>0.05</mn></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{v_2=0.05}
+</annotation></semantics></math></p>
+<p>位置更新为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>x</mi><mn>2</mn></msub><mo>=</mo><mi>−</mi><mn>0.00075</mn><mo>+</mo><mn>0.01</mn><mo>×</mo><mn>0.05</mn></mrow><annotation encoding="application/x-tex">
+x_2=-0.00075+0.01\times0.05
+</annotation></semantics></math></p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>x</mi><mn>2</mn></msub><mo>=</mo><mi>−</mi><mn>0.00025</mn></mrow><annotation encoding="application/x-tex">
+x_2=-0.00025
+</annotation></semantics></math></p>
+<p>现在位置和速度都回到了初始状态。</p>
+<p>所以后面将重复完全相同的过程。</p>
+<figure class="flow">
+<svg width="165pt" height="324pt" viewBox="0.00 0.00 165.00 324.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g class="graph" transform="scale(1 1) rotate(0) translate(4 320)">
+<title>
+G
+</title>
+<g class="node">
+<title>
+A
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M145,-316C145,-316 66,-316 66,-316 60,-316 54,-310 54,-304 54,-304 54,-292 54,-292 54,-286 60,-280 66,-280 66,-280 145,-280 145,-280 151,-280 157,-286 157,-292 157,-292 157,-304 157,-304 157,-310 151,-316 145,-316"/> <text text-anchor="middle" x="105.5" y="-301.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">速度 +0.05</text> <text text-anchor="middle" x="105.5" y="-287.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">位置 -0.25 mm</text> </g> <g class="node">
+<title>
+B
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M115.5,-260C115.5,-260 15.5,-260 15.5,-260 9.5,-260 3.5,-254 3.5,-248 3.5,-248 3.5,-236 3.5,-236 3.5,-230 9.5,-224 15.5,-224 15.5,-224 115.5,-224 115.5,-224 121.5,-224 127.5,-230 127.5,-236 127.5,-236 127.5,-248 127.5,-248 127.5,-254 121.5,-260 115.5,-260"/> <text text-anchor="middle" x="65.5" y="-238.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">PD 输出 -14.975 N</text> </g> <g class="edge">
+<title>
+A-&gt;B
+</title>
+<path fill="none" stroke="#478575" d="M92.84,-279.91C89.56,-275.48 85.97,-270.64 82.5,-265.96"/> <polygon fill="#478575" stroke="#478575" points="84.35,-264.33 78.21,-260.16 80.41,-267.24 84.35,-264.33"/> </g> <g class="node">
+<title>
+C
+</title>
+<path fill="#fbe6cd" stroke="#84ac9e" d="M92,-204C92,-204 39,-204 39,-204 33,-204 27,-198 27,-192 27,-192 27,-180 27,-180 27,-174 33,-168 39,-168 39,-168 92,-168 92,-168 98,-168 104,-174 104,-180 104,-180 104,-192 104,-192 104,-198 98,-204 92,-204"/> <text text-anchor="middle" x="65.5" y="-189.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">限幅 -10 N</text> <text text-anchor="middle" x="65.5" y="-175.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">导数 D = 0</text> </g> <g class="edge">
+<title>
+B-&gt;C
+</title>
+<path fill="none" stroke="#478575" d="M65.5,-223.91C65.5,-219.88 65.5,-215.49 65.5,-211.21"/> <polygon fill="#478575" stroke="#478575" points="67.95,-211.16 65.5,-204.16 63.05,-211.16 67.95,-211.16"/> </g> <g class="node">
+<title>
+D
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M104,-148C104,-148 25,-148 25,-148 19,-148 13,-142 13,-136 13,-136 13,-124 13,-124 13,-118 19,-112 25,-112 25,-112 104,-112 104,-112 110,-112 116,-118 116,-124 116,-124 116,-136 116,-136 116,-142 110,-148 104,-148"/> <text text-anchor="middle" x="64.5" y="-133.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">速度 -0.05</text> <text text-anchor="middle" x="64.5" y="-119.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">位置 -0.75 mm</text> </g> <g class="edge">
+<title>
+C-&gt;D
+</title>
+<path fill="none" stroke="#478575" d="M65.18,-167.91C65.11,-163.88 65.03,-159.49 64.95,-155.21"/> <polygon fill="#478575" stroke="#478575" points="67.4,-155.11 64.82,-148.16 62.5,-155.2 67.4,-155.11"/> </g> <g class="node">
+<title>
+E
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M115,-92C115,-92 12,-92 12,-92 6,-92 0,-86 0,-80 0,-80 0,-68 0,-68 0,-62 6,-56 12,-56 12,-56 115,-56 115,-56 121,-56 127,-62 127,-68 127,-68 127,-80 127,-80 127,-86 121,-92 115,-92"/> <text text-anchor="middle" x="63.5" y="-70.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">PD 输出 +15.075 N</text> </g> <g class="edge">
+<title>
+D-&gt;E
+</title>
+<path fill="none" stroke="#478575" d="M64.18,-111.91C64.11,-107.88 64.03,-103.49 63.95,-99.21"/> <polygon fill="#478575" stroke="#478575" points="66.4,-99.11 63.82,-92.16 61.5,-99.2 66.4,-99.11"/> </g> <g class="node">
+<title>
+F
+</title>
+<path fill="#fbe6cd" stroke="#84ac9e" d="M132.5,-36C132.5,-36 76.5,-36 76.5,-36 70.5,-36 64.5,-30 64.5,-24 64.5,-24 64.5,-12 64.5,-12 64.5,-6 70.5,0 76.5,0 76.5,0 132.5,0 132.5,0 138.5,0 144.5,-6 144.5,-12 144.5,-12 144.5,-24 144.5,-24 144.5,-30 138.5,-36 132.5,-36"/> <text text-anchor="middle" x="104.5" y="-21.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">限幅 +10 N</text> <text text-anchor="middle" x="104.5" y="-7.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">导数 D = 0</text> </g> <g class="edge">
+<title>
+E-&gt;F
+</title>
+<path fill="none" stroke="#478575" d="M76.47,-55.91C79.84,-51.48 83.52,-46.64 87.07,-41.96"/> <polygon fill="#478575" stroke="#478575" points="89.19,-43.22 91.47,-36.16 85.29,-40.25 89.19,-43.22"/> </g> <g class="edge">
+<title>
+F-&gt;A
+</title>
+<path fill="none" stroke="#478575" d="M119.96,-36.01C124.63,-41.96 129.36,-48.93 132.5,-56 145.93,-86.18 146.5,-95.96 146.5,-129 146.5,-187 146.5,-187 146.5,-187 146.5,-219.95 146.7,-229.8 133.5,-260 131.42,-264.77 128.6,-269.49 125.55,-273.88"/> <polygon fill="#478575" stroke="#478575" points="123.49,-272.55 121.3,-279.64 127.43,-275.46 123.49,-272.55"/> </g> </g>
+</svg>
+</figure>
+<p>这种现象叫作<strong>二周期振荡（Period-2 Oscillation）</strong>，也可以视为离散系统中的一种极限环现象。</p>
+<hr />
+<h1 id="s13">十三、实际 MuJoCo 运行结果</h1>
+<p>我使用了如下最小模型。</p>
+<pre class="xml"><code>&lt;mujoco&gt;
+    &lt;option
+        timestep=&quot;0.01&quot;
+        integrator=&quot;implicitfast&quot;
+        gravity=&quot;0 0 0&quot;
+    /&gt;
+
+    &lt;worldbody&gt;
+        &lt;body&gt;
+            &lt;joint
+                name=&quot;x&quot;
+                type=&quot;slide&quot;
+                axis=&quot;1 0 0&quot;
+            /&gt;
+
+            &lt;geom
+                type=&quot;sphere&quot;
+                size=&quot;.1&quot;
+                mass=&quot;1&quot;
+            /&gt;
+        &lt;/body&gt;
+    &lt;/worldbody&gt;
+
+    &lt;actuator&gt;
+        &lt;position
+            joint=&quot;x&quot;
+            kp=&quot;100&quot;
+            kv=&quot;300&quot;
+            forcerange=&quot;-10 10&quot;
+        /&gt;
+    &lt;/actuator&gt;
+&lt;/mujoco&gt;</code></pre>
+<p>这里没有桌面、没有摩擦、没有接触，也没有重力。</p>
+<p>这样可以排除第一个问题的干扰。</p>
+<h2 id="mujoco-4.2.0implicitfast10-ms">13.1 MuJoCo 4.2.0，implicitfast，10 ms</h2>
+<p>实际运行得到：</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th style="text-align: right;">仿真步</th>
+<th style="text-align: right;">位置 mm</th>
+<th style="text-align: right;">速度 m/s</th>
+<th style="text-align: right;">执行器输出 N</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">-0.25</td>
+<td style="text-align: right;">0.05</td>
+<td style="text-align: right;">-10</td>
+</tr>
+<tr>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">-0.75</td>
+<td style="text-align: right;">-0.05</td>
+<td style="text-align: right;">10</td>
+</tr>
+<tr>
+<td style="text-align: right;">2</td>
+<td style="text-align: right;">-0.25</td>
+<td style="text-align: right;">0.05</td>
+<td style="text-align: right;">-10</td>
+</tr>
+<tr>
+<td style="text-align: right;">3</td>
+<td style="text-align: right;">-0.75</td>
+<td style="text-align: right;">-0.05</td>
+<td style="text-align: right;">10</td>
+</tr>
+<tr>
+<td style="text-align: right;">4</td>
+<td style="text-align: right;">-0.25</td>
+<td style="text-align: right;">0.05</td>
+<td style="text-align: right;">-10</td>
+</tr>
+<tr>
+<td style="text-align: right;">5</td>
+<td style="text-align: right;">-0.75</td>
+<td style="text-align: right;">-0.05</td>
+<td style="text-align: right;">10</td>
+</tr>
+</tbody>
+</table></div>
+<pre class="text"><code>执行器输出力
+
++10 │     ●         ●         ●         ●
+    │    ╱ ╲       ╱ ╲       ╱ ╲       ╱
+    │   ╱   ╲     ╱   ╲     ╱   ╲     ╱
+  0 │──╱─────╲───╱─────╲───╱─────╲───╱───
+    │ ╱       ╲ ╱       ╲ ╱       ╲ ╱
+-10 │●         ●         ●         ●
+    └─────────────────────────────────────
+     0    1    2    3    4    5    6    7
+                       仿真步</code></pre>
+<p>这和刚才推导的结果完全一致。</p>
+<p>每次时间步长为 10 ms，两个时间步完成一次振荡。</p>
+<p>因此振荡频率为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>f</mi><mo>=</mo><mfrac><mn>1</mn><mrow><mn>2</mn><mi>h</mi></mrow></mfrac></mrow><annotation encoding="application/x-tex">
+f=\frac{1}{2h}
+</annotation></semantics></math></p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>f</mi><mo>=</mo><mfrac><mn>1</mn><mrow><mn>2</mn><mo>×</mo><mn>0.01</mn></mrow></mfrac><mo>=</mo><mn>50</mn><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">H</mi><mi mathvariant="normal">z</mi></mrow></mrow><annotation encoding="application/x-tex">
+f=\frac{1}{2\times0.01}=50\ \mathrm{Hz}
+</annotation></semantics></math></p>
+<p>所以如果你在机器人仿真中看到力矩以仿真频率的一半交替变化，就非常值得检查这种二周期振荡。</p>
+<hr />
+<h2 id="把-timestep-从-10-ms-减小到-2-ms">13.2 把 timestep 从 10 ms 减小到 2 ms</h2>
+<p>其他参数完全保持不变。</p>
+<p>MuJoCo 4.2.0 实测结果：</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th style="text-align: right;">仿真步</th>
+<th style="text-align: right;">速度 m/s</th>
+<th style="text-align: right;">执行器输出 N</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0.050000</td>
+<td style="text-align: right;">-10.000</td>
+</tr>
+<tr>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">0.030000</td>
+<td style="text-align: right;">-8.981</td>
+</tr>
+<tr>
+<td style="text-align: right;">2</td>
+<td style="text-align: right;">0.018774 左右</td>
+<td style="text-align: right;">进入非饱和区</td>
+</tr>
+<tr>
+<td style="text-align: right;">后续</td>
+<td style="text-align: right;">逐渐衰减</td>
+<td style="text-align: right;">逐渐减小</td>
+</tr>
+</tbody>
+</table></div>
+<p>第一步的速度变化只有</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi mathvariant="normal">Δ</mi><mi>v</mi><mo>=</mo><mn>0.002</mn><mo>×</mo><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mn>10</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mi>−</mi><mn>0.02</mn></mrow><annotation encoding="application/x-tex">
+\Delta v=0.002\times(-10)=-0.02
+</annotation></semantics></math></p>
+<p>因此</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>v</mi><mn>1</mn></msub><mo>=</mo><mn>0.05</mn><mo>−</mo><mn>0.02</mn><mo>=</mo><mn>0.03</mn></mrow><annotation encoding="application/x-tex">
+v_1=0.05-0.02=0.03
+</annotation></semantics></math></p>
+<p>此时已经重新进入 PD 控制的线性区域。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mi>−</mi><mn>300</mn></mrow><annotation encoding="application/x-tex">
+D=-300
+</annotation></semantics></math></p>
+<p>于是隐式积分器的阻尼保护重新生效。</p>
+<p>在实际运行中，第 12 个采样点的执行器力已经下降到约 -0.082 N。</p>
+<p><strong>这正是你所观察到的，时间步长越大越容易出现两端震荡的原因。</strong></p>
+<hr />
+<h1 id="s14">十四、为什么不同 MuJoCo 版本表现还不一样</h1>
+<p>这是我这次验证中发现的一个很值得关注的细节。</p>
+<p>同一个 XML，相同初始化、相同 PD 参数和相同 timestep，运行结果如下。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th>MuJoCo 版本</th>
+<th>积分器</th>
+<th style="text-align: right;">timestep</th>
+<th>实测结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>3.3.7</td>
+<td>Euler</td>
+<td style="text-align: right;">10 ms</td>
+<td>持续两端振荡</td>
+</tr>
+<tr>
+<td>3.3.7</td>
+<td>implicitfast</td>
+<td style="text-align: right;">10 ms</td>
+<td>速度逐渐衰减</td>
+</tr>
+<tr>
+<td>4.2.0</td>
+<td>Euler</td>
+<td style="text-align: right;">10 ms</td>
+<td>持续两端振荡</td>
+</tr>
+<tr>
+<td>4.2.0</td>
+<td>implicitfast</td>
+<td style="text-align: right;">10 ms</td>
+<td><strong>持续两端振荡</strong></td>
+</tr>
+<tr>
+<td>3.3.7</td>
+<td>implicitfast</td>
+<td style="text-align: right;">2 ms</td>
+<td>振荡消失</td>
+</tr>
+<tr>
+<td>4.2.0</td>
+<td>implicitfast</td>
+<td style="text-align: right;">2 ms</td>
+<td>振荡消失</td>
+</tr>
+</tbody>
+</table></div>
+<p>我进一步检查了两个版本的源码。</p>
+<h2 id="mujoco-3.3.7">14.1 MuJoCo 3.3.7</h2>
+<p>在计算执行器速度导数时，对于本实验使用的仿射执行器，直接读取阻尼系数。</p>
+<pre class="c"><code>bias_vel = (
+    m-&gt;actuator_biasprm + mjNBIAS*i
+)[2];</code></pre>
+<p>在这个案例中，即使执行器输出已经被限制为 ±10 N，速度导数计算仍然使用了原本的阻尼系数。</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mi>−</mi><mn>300</mn></mrow><annotation encoding="application/x-tex">
+D=-300
+</annotation></semantics></math></p>
+<p>因此在第一步中</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>v</mi><mn>1</mn></msub><mo>=</mo><mn>0.05</mn><mo>+</mo><mfrac><mrow><mn>0.01</mn><mo>×</mo><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mn>10</mn><mo stretchy="false" form="postfix">)</mo></mrow><mrow><mn>1</mn><mo>+</mo><mn>0.01</mn><mo>×</mo><mn>300</mn></mrow></mfrac></mrow><annotation encoding="application/x-tex">
+v_1=0.05+\frac{0.01\times(-10)}
+{1+0.01\times300}
+</annotation></semantics></math></p>
+<p>得到</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>v</mi><mn>1</mn></msub><mo>=</mo><mn>0.025</mn></mrow><annotation encoding="application/x-tex">
+v_1=0.025
+</annotation></semantics></math></p>
+<p>实际运行结果也确实如此。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th style="text-align: right;">步数</th>
+<th style="text-align: right;">速度 m/s</th>
+<th style="text-align: right;">输出力 N</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">0.050000</td>
+<td style="text-align: right;">-10.000</td>
+</tr>
+<tr>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">0.025000</td>
+<td style="text-align: right;">-7.500</td>
+</tr>
+<tr>
+<td style="text-align: right;">2</td>
+<td style="text-align: right;">0.006250</td>
+<td style="text-align: right;">-1.881</td>
+</tr>
+<tr>
+<td style="text-align: right;">3</td>
+<td style="text-align: right;">0.001547</td>
+<td style="text-align: right;">-0.472</td>
+</tr>
+<tr>
+<td style="text-align: right;">4</td>
+<td style="text-align: right;">0.000367</td>
+<td style="text-align: right;">-0.118</td>
+</tr>
+</tbody>
+</table></div>
+<p>源码：<a href="https://github.com/google-deepmind/mujoco/blob/3.3.7/src/engine/engine_derivative.c#L798-L850">MuJoCo 3.3.7 — engine_derivative.c</a></p>
+<h2 id="mujoco-4.2.0">14.2 MuJoCo 4.2.0</h2>
+<p>在这个版本中，可以明确看到针对执行器力限幅的导数跳过逻辑。</p>
+<pre class="c"><code>if (m-&gt;actuator_forcelimited[i]) {
+    int oadr = m-&gt;actuator_outadr[i];
+    const mjtNum* range =
+        m-&gt;actuator_forcerange + 2*i;
+
+    mjtNum force = d-&gt;actuator_force[oadr];
+
+    if (force &lt;= range[0] || force &gt;= range[1]) {
+        return 1;
+    }
+}</code></pre>
+<p>随后在计算执行器速度导数时</p>
+<pre class="c"><code>if (mjd_actuatorDerivSkip(m, d, i, sleep_filter)) {
+    continue;
+}</code></pre>
+<p>也就是说，执行器进入了这里的标量力饱和状态之后，会跳过该执行器的导数贡献。</p>
+<p>在这个单执行器实验中就表现为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">
+D=0
+</annotation></semantics></math></p>
+<p>源码：</p>
+<ul>
+<li><a href="https://github.com/google-deepmind/mujoco/blob/4.2.0/src/engine/engine_derivative.c#L4528-L4548">MuJoCo 4.2.0 — 限幅判断</a></li>
+<li><a href="https://github.com/google-deepmind/mujoco/blob/4.2.0/src/engine/engine_derivative.c#L4862-L4885">MuJoCo 4.2.0 — 执行器速度导数计算</a></li>
+</ul>
+<p>这其实体现了一个很有意思的数值仿真问题。</p>
+<h3 id="从数学导数的角度">从数学导数的角度</h3>
+<p>4.2.0 在饱和区使用零导数，符合限幅函数本身的局部数学性质。</p>
+<h3 id="从数值稳定性的角度">从数值稳定性的角度</h3>
+<p>3.3.7 保留了未饱和的阻尼导数，在这个实验中反而给系统提供了额外的数值稳定性。</p>
+<h3 id="从物理准确性的角度">从物理准确性的角度</h3>
+<p>两种方式都存在局限。</p>
+<ul>
+<li>保留原始导数，可能人为引入实际饱和执行器没有的阻尼。</li>
+<li>使用严格局部导数，可能无法预测一个时间步之内穿过多个限幅区域的行为。</li>
+</ul>
+<p>因此不能简单地说某个版本绝对正确，另一个版本绝对错误。</p>
+<p><strong>更深层的问题是，使用当前点的一阶导数来近似一个跨越多个非线性区域的时间步，可能产生很大的预测误差。</strong></p>
+<hr />
+<h1 id="s15">十五、为什么大 timestep 特别容易触发这个问题</h1>
+<p>我们还可以推导出一个简单的判断条件。</p>
+<p>假设只有速度控制</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>F</mi><mo>=</mo><mrow><mi mathvariant="normal">clip</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mi>b</mi><mi>v</mi><mo>,</mo><mi>−</mi><msub><mi>F</mi><mi mathvariant="normal">max</mi></msub><mo>,</mo><msub><mi>F</mi><mi mathvariant="normal">max</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">
+F=\operatorname{clip}(-bv,-F_{\max},F_{\max})
+</annotation></semantics></math></p>
+<p>进入饱和区的速度阈值为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msub><mi>v</mi><mrow><mi mathvariant="normal">s</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">t</mi></mrow></msub><mo>=</mo><mfrac><msub><mi>F</mi><mi mathvariant="normal">max</mi></msub><mi>b</mi></mfrac></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+v_{\mathrm{sat}}=\frac{F_{\max}}b
+}
+</annotation></semantics></math></p>
+<p>而最大力在一个时间步内能够产生的速度变化量为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi mathvariant="normal">Δ</mi><msub><mi>v</mi><mi mathvariant="normal">max</mi></msub><mo>=</mo><mfrac><mrow><mi>h</mi><msub><mi>F</mi><mi mathvariant="normal">max</mi></msub></mrow><mi>m</mi></mfrac></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+\Delta v_{\max}=\frac{hF_{\max}}m
+}
+</annotation></semantics></math></p>
+<p>如果一次更新能够从正饱和区直接跳到负饱和区，就可能产生持续振荡。</p>
+<p>对于对称二周期轨迹，条件为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi mathvariant="normal">Δ</mi><msub><mi>v</mi><mi mathvariant="normal">max</mi></msub><mo>&gt;</mo><mn>2</mn><msub><mi>v</mi><mrow><mi mathvariant="normal">s</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">t</mi></mrow></msub></mrow><annotation encoding="application/x-tex">
+\Delta v_{\max}&gt;2v_{\mathrm{sat}}
+</annotation></semantics></math></p>
+<p>代入</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mfrac><mrow><mi>h</mi><msub><mi>F</mi><mi mathvariant="normal">max</mi></msub></mrow><mi>m</mi></mfrac><mo>&gt;</mo><mn>2</mn><mfrac><msub><mi>F</mi><mi mathvariant="normal">max</mi></msub><mi>b</mi></mfrac></mrow><annotation encoding="application/x-tex">
+\frac{hF_{\max}}m&gt;
+2\frac{F_{\max}}b
+</annotation></semantics></math></p>
+<p>两边消掉最大力</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mfrac><mrow><mi>h</mi><mi>b</mi></mrow><mi>m</mi></mfrac><mo>&gt;</mo><mn>2</mn></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+\frac{hb}{m}&gt;2
+}
+</annotation></semantics></math></p>
+<p>因此，在这个简化模型下，危险因素非常明确。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th>参数</th>
+<th>为什么影响稳定性</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>timestep <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>h</mi><annotation encoding="application/x-tex">h</annotation></semantics></math> 越大</td>
+<td>每次速度更新量越大</td>
+</tr>
+<tr>
+<td>阻尼增益 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>b</mi><annotation encoding="application/x-tex">b</annotation></semantics></math> 越大</td>
+<td>非饱和速度范围越窄</td>
+</tr>
+<tr>
+<td>质量 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>m</mi><annotation encoding="application/x-tex">m</annotation></semantics></math> 越小</td>
+<td>同样的力产生更大的加速度</td>
+</tr>
+<tr>
+<td>等效转动惯量越小</td>
+<td>同样的力矩产生更大的角加速度</td>
+</tr>
+</tbody>
+</table></div>
+<p>对于旋转关节，对应的量是</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mfrac><mrow><mi>h</mi><msub><mi>K</mi><mi>d</mi></msub></mrow><msub><mi>I</mi><mrow><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi><mi mathvariant="normal">f</mi></mrow></msub></mfrac></menclose><annotation encoding="application/x-tex">
+\boxed{
+\frac{hK_d}{I_{\mathrm{eff}}}
+}
+</annotation></semantics></math></p>
+<p>其中 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>I</mi><mrow><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi><mi mathvariant="normal">f</mi></mrow></msub><annotation encoding="application/x-tex">I_{\mathrm{eff}}</annotation></semantics></math> 是当前姿态下的等效转动惯量。</p>
+<p>举一个示意性的机器人关节例子。</p>
+<p>假设</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>I</mi><mrow><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi><mi mathvariant="normal">f</mi></mrow></msub><mo>=</mo><mn>0.01</mn><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">k</mi><mi mathvariant="normal">g</mi><mspace width="0.167em"></mspace><msup><mi mathvariant="normal">m</mi><mn mathvariant="normal">2</mn></msup></mrow></mrow><annotation encoding="application/x-tex">
+I_{\mathrm{eff}}=0.01\ \mathrm{kg\,m^2}
+</annotation></semantics></math></p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>K</mi><mi>d</mi></msub><mo>=</mo><mn>5</mn><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">N</mi><mi mathvariant="normal">m</mi><mspace width="0.167em"></mspace><mi mathvariant="normal">s</mi><mi mathvariant="normal">/</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">d</mi></mrow></mrow><annotation encoding="application/x-tex">
+K_d=5\ \mathrm{Nm\,s/rad}
+</annotation></semantics></math></p>
+<p>那么简化模型的临界时间步长为</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>h</mi><mrow><mi mathvariant="normal">c</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">c</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">l</mi></mrow></msub><mo>=</mo><mfrac><mrow><mn>2</mn><msub><mi>I</mi><mrow><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi><mi mathvariant="normal">f</mi></mrow></msub></mrow><msub><mi>K</mi><mi>d</mi></msub></mfrac></mrow><annotation encoding="application/x-tex">
+h_{\mathrm{critical}}=
+\frac{2I_{\mathrm{eff}}}{K_d}
+</annotation></semantics></math></p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>h</mi><mrow><mi mathvariant="normal">c</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">c</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">l</mi></mrow></msub><mo>=</mo><mfrac><mrow><mn>2</mn><mo>×</mo><mn>0.01</mn></mrow><mn>5</mn></mfrac><mo>=</mo><mn>0.004</mn><mspace width="0.222em"></mspace><mi mathvariant="normal">s</mi></mrow><annotation encoding="application/x-tex">
+h_{\mathrm{critical}}=
+\frac{2\times0.01}{5}=0.004\ \mathrm s
+</annotation></semantics></math></p>
+<p>即 4 ms。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th style="text-align: right;">timestep</th>
+<th style="text-align: right;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>h</mi><msub><mi>K</mi><mi>d</mi></msub><mi>/</mi><msub><mi>I</mi><mrow><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi><mi mathvariant="normal">f</mi></mrow></msub></mrow><annotation encoding="application/x-tex">hK_d/I_{\mathrm{eff}}</annotation></semantics></math></th>
+<th>简化模型判断</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">1 ms</td>
+<td style="text-align: right;">0.5</td>
+<td>平稳衰减</td>
+</tr>
+<tr>
+<td style="text-align: right;">2 ms</td>
+<td style="text-align: right;">1</td>
+<td>临界一步停止</td>
+</tr>
+<tr>
+<td style="text-align: right;">3 ms</td>
+<td style="text-align: right;">1.5</td>
+<td>振荡衰减</td>
+</tr>
+<tr>
+<td style="text-align: right;">4 ms</td>
+<td style="text-align: right;">2</td>
+<td>临界持续振荡</td>
+</tr>
+<tr>
+<td style="text-align: right;">5 ms</td>
+<td style="text-align: right;">2.5</td>
+<td>存在持续振荡风险</td>
+</tr>
+<tr>
+<td style="text-align: right;">10 ms</td>
+<td style="text-align: right;">5</td>
+<td>风险明显</td>
+</tr>
+</tbody>
+</table></div>
+<p>这只是帮助理解的单关节判据。多关节机器人还需要考虑质量矩阵耦合、位置增益、传动比、接触约束以及完整的离散闭环稳定性。</p>
+<hr />
+<h1 id="s16">十六、这两个问题本质上有什么共同点</h1>
+<p>现在把两个问题放在一起看。</p>
+<div class="wide"><table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr>
+<th></th>
+<th>第一个问题</th>
+<th>第二个问题</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>物理对象</td>
+<td>摩擦接触</td>
+<td>电机执行器</td>
+</tr>
+<tr>
+<td>数学特性</td>
+<td>静摩擦在零速度处具有集合值关系</td>
+<td>限幅函数具有分段线性特性</td>
+</tr>
+<tr>
+<td>难点</td>
+<td>静止和滑动之间的转换</td>
+<td>饱和和非饱和之间的转换</td>
+</tr>
+<tr>
+<td>MuJoCo 的处理</td>
+<td>正则化软约束</td>
+<td>力限幅和局部导数线性化</td>
+</tr>
+<tr>
+<td>关键公式</td>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>−</mo><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub><mo>=</mo><mi>−</mi><mi>R</mi><mi>f</mi></mrow><annotation encoding="application/x-tex">a-a_{\mathrm{ref}}=-Rf</annotation></semantics></math></td>
+<td><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>=</mo><msub><mi>v</mi><mi>t</mi></msub><mo>+</mo><mi>h</mi><mo stretchy="false" form="prefix">(</mo><mi>M</mi><mo>−</mo><mi>h</mi><mi>D</mi><msup><mo stretchy="false" form="postfix">)</mo><mrow><mi>−</mi><mn>1</mn></mrow></msup><mi>M</mi><msub><mi>a</mi><mi>t</mi></msub></mrow><annotation encoding="application/x-tex">v_{t+1}=v_t+h(M-hD)^{-1}Ma_t</annotation></semantics></math></td>
+</tr>
+<tr>
+<td>可能产生的误差</td>
+<td>静态滑移、约束柔顺性</td>
+<td>过冲、二周期振荡</td>
+</tr>
+<tr>
+<td>求解器充分收敛后是否仍可能出现</td>
+<td>可以</td>
+<td>可以</td>
+</tr>
+<tr>
+<td>仅增加 solver iterations 是否有效</td>
+<td>通常无法消除模型慢滑</td>
+<td>通常无法解决积分振荡</td>
+</tr>
+</tbody>
+</table></div>
+<p>它们有一个共同的背景。</p>
+<p><strong>真实世界中的大量物理过程具有非光滑性（Non-smoothness）。</strong></p>
+<p>例如：</p>
+<ul>
+<li>接触与分离。</li>
+<li>黏着与滑动。</li>
+<li>电机饱和与非饱和。</li>
+<li>关节进入和离开限位。</li>
+<li>碰撞前与碰撞后。</li>
+</ul>
+<p>而数值仿真需要使用有限的时间步长、有限的计算量以及各种近似方法，去表示这些非光滑过程。</p>
+<p>一旦时间步内跨越了多个状态，或者近似模型改变了理想物理关系，误差就可能变得明显。</p>
+<hr />
+<h1 id="s17">十七、工程上怎么解决这两个问题</h1>
+<h2 id="第一个问题抓取滑移和静摩擦不稳定">17.1 第一个问题，抓取滑移和静摩擦不稳定</h2>
+<p>我建议按照下面的顺序排查。</p>
+<h3 id="方法一使用-elliptic-摩擦锥并增加-impratio">方法一，使用 elliptic 摩擦锥并增加 impratio</h3>
+<p>例如</p>
+<pre class="xml"><code>&lt;option
+    cone=&quot;elliptic&quot;
+    solver=&quot;Newton&quot;
+    impratio=&quot;10&quot;
+/&gt;</code></pre>
+<p>MuJoCo 中，对于椭圆接触摩擦方向，有这样的源码。</p>
+<pre class="c"><code>R[i+1] = R[i] / mju_max(mjMINVAL, m-&gt;opt.impratio);</code></pre>
+<p>因此对于对应的首个切向摩擦维度</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msub><mi>R</mi><mrow><mi mathvariant="normal">f</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">c</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">o</mi><mi mathvariant="normal">n</mi></mrow></msub><mo>=</mo><mfrac><msub><mi>R</mi><mrow><mi mathvariant="normal">n</mi><mi mathvariant="normal">o</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">m</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">l</mi></mrow></msub><mrow><mi mathvariant="normal">i</mi><mi mathvariant="normal">m</mi><mi mathvariant="normal">p</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">o</mi></mrow></mfrac></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+R_{\mathrm{friction}}
+=\frac{R_{\mathrm{normal}}}{\mathrm{impratio}}
+}
+</annotation></semantics></math></p>
+<p>这样就可以在保留一定法向柔顺性的同时，让切向摩擦约束更硬。</p>
+<p>源码：<a href="https://github.com/google-deepmind/mujoco/blob/3.3.7/src/engine/engine_core_constraint.c#L1440-L1448">engine_core_constraint.c 第 1440 行</a></p>
+<p>可以逐步测试</p>
+<pre class="text"><code>impratio = 1
+impratio = 5
+impratio = 10
+impratio = 50
+impratio = 100</code></pre>
+<p>太大的值也可能恶化数值条件，因此需要结合实际场景验证。</p>
+<h3 id="方法二启用-noslip">方法二，启用 NoSlip</h3>
+<pre class="xml"><code>&lt;option
+    cone=&quot;elliptic&quot;
+    solver=&quot;Newton&quot;
+    noslip_iterations=&quot;2&quot;
+/&gt;</code></pre>
+<p>NoSlip 的基本思想是：</p>
+<ol type="1">
+<li>首先使用正常的软约束求解器求解接触问题。</li>
+<li>固定已有的法向接触求解结果。</li>
+<li>对摩擦方向进行额外求解。</li>
+<li>在相应的摩擦求解中去除正则化。</li>
+</ol>
+<p>这能够显著减少软约束导致的慢滑。</p>
+<p>代价是额外计算开销，以及某些过约束接触下潜在的抖动和逆动力学一致性问题。</p>
+<p>官方资料：<a href="https://mujoco.readthedocs.io/en/stable/computation/">MuJoCo — NoSlip solver</a></p>
+<h3 id="方法三合理调整-solimp-和-solref">方法三，合理调整 solimp 和 solref</h3>
+<pre class="xml"><code>&lt;geom
+    solimp=&quot;0.95 0.99 0.001&quot;
+    solref=&quot;0.01 1&quot;
+/&gt;</code></pre>
+<p>这里是一组可以用于对照实验的配置，并非所有机器人都适用的最优值。</p>
+<h3 id="方法四检查摩擦能力是否真的足够">方法四，检查摩擦能力是否真的足够</h3>
+<p>对于抓取物体，应该首先检查</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="postfix">∥</mo><msub><mi>f</mi><mi>t</mi></msub><mo stretchy="false" form="postfix">∥</mo><mo>≤</mo><mi>μ</mi><msub><mi>f</mi><mi>n</mi></msub></mrow><annotation encoding="application/x-tex">
+\|f_t\|\leq\mu f_n
+</annotation></semantics></math></p>
+<p>如果机械夹爪的夹持力本来就不足，物体滑落可能是合理的物理结果。</p>
+<p>这种情况下继续减小 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>R</mi><annotation encoding="application/x-tex">R</annotation></semantics></math>，也无法无限提高实际允许的摩擦力。</p>
+<hr />
+<h2 id="第二个问题执行器振荡">17.2 第二个问题，执行器振荡</h2>
+<h3 id="方法一减小物理仿真-timestep">方法一，减小物理仿真 timestep</h3>
+<pre class="xml"><code>&lt;option timestep=&quot;0.001&quot;/&gt;</code></pre>
+<p>或者使用</p>
+<pre class="xml"><code>&lt;option timestep=&quot;0.002&quot;/&gt;</code></pre>
+<p>这是最直接的对照实验。</p>
+<p>尤其注意区分物理仿真频率和策略控制频率。</p>
+<p>假设一个机器人策略每秒输出 50 次动作。</p>
+<p>可以采用</p>
+<pre class="text"><code>策略控制频率     50 Hz
+物理仿真频率    500 Hz
+
+每次策略输出对应 10 个物理仿真步</code></pre>
+<figure class="flow">
+<svg width="167pt" height="324pt" viewBox="0.00 0.00 167.00 324.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g class="graph" transform="scale(1 1) rotate(0) translate(4 320)">
+<title>
+G
+</title>
+<g class="node">
+<title>
+A
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M147,-316C147,-316 12,-316 12,-316 6,-316 0,-310 0,-304 0,-304 0,-292 0,-292 0,-286 6,-280 12,-280 12,-280 147,-280 147,-280 153,-280 159,-286 159,-292 159,-292 159,-304 159,-304 159,-310 153,-316 147,-316"/> <text text-anchor="middle" x="79.5" y="-294.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">Policy 输出目标关节位置</text> </g> <g class="node">
+<title>
+B
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M104,-260C104,-260 55,-260 55,-260 49,-260 43,-254 43,-248 43,-248 43,-236 43,-236 43,-230 49,-224 55,-224 55,-224 104,-224 104,-224 110,-224 116,-230 116,-236 116,-236 116,-248 116,-248 116,-254 110,-260 104,-260"/> <text text-anchor="middle" x="79.5" y="-245.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">物理步 1</text> <text text-anchor="middle" x="79.5" y="-231.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">PD + 积分</text> </g> <g class="edge">
+<title>
+A-&gt;B
+</title>
+<path fill="none" stroke="#478575" d="M79.5,-279.91C79.5,-275.88 79.5,-271.49 79.5,-267.21"/> <polygon fill="#478575" stroke="#478575" points="81.95,-267.16 79.5,-260.16 77.05,-267.16 81.95,-267.16"/> </g> <g class="node">
+<title>
+C
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M104,-204C104,-204 55,-204 55,-204 49,-204 43,-198 43,-192 43,-192 43,-180 43,-180 43,-174 49,-168 55,-168 55,-168 104,-168 104,-168 110,-168 116,-174 116,-180 116,-180 116,-192 116,-192 116,-198 110,-204 104,-204"/> <text text-anchor="middle" x="79.5" y="-189.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">物理步 2</text> <text text-anchor="middle" x="79.5" y="-175.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">PD + 积分</text> </g> <g class="edge">
+<title>
+B-&gt;C
+</title>
+<path fill="none" stroke="#478575" d="M79.5,-223.91C79.5,-219.88 79.5,-215.49 79.5,-211.21"/> <polygon fill="#478575" stroke="#478575" points="81.95,-211.16 79.5,-204.16 77.05,-211.16 81.95,-211.16"/> </g> <g class="node">
+<title>
+D
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M95,-148C95,-148 64,-148 64,-148 58,-148 52,-142 52,-136 52,-136 52,-124 52,-124 52,-118 58,-112 64,-112 64,-112 95,-112 95,-112 101,-112 107,-118 107,-124 107,-124 107,-136 107,-136 107,-142 101,-148 95,-148"/> <text text-anchor="middle" x="79.5" y="-126.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">···</text> </g> <g class="edge">
+<title>
+C-&gt;D
+</title>
+<path fill="none" stroke="#478575" d="M79.5,-167.91C79.5,-163.88 79.5,-159.49 79.5,-155.21"/> <polygon fill="#478575" stroke="#478575" points="81.95,-155.16 79.5,-148.16 77.05,-155.16 81.95,-155.16"/> </g> <g class="node">
+<title>
+E
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M104,-92C104,-92 55,-92 55,-92 49,-92 43,-86 43,-80 43,-80 43,-68 43,-68 43,-62 49,-56 55,-56 55,-56 104,-56 104,-56 110,-56 116,-62 116,-68 116,-68 116,-80 116,-80 116,-86 110,-92 104,-92"/> <text text-anchor="middle" x="79.5" y="-77.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">物理步 10</text> <text text-anchor="middle" x="79.5" y="-63.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">PD + 积分</text> </g> <g class="edge">
+<title>
+D-&gt;E
+</title>
+<path fill="none" stroke="#478575" d="M79.5,-111.91C79.5,-107.88 79.5,-103.49 79.5,-99.21"/> <polygon fill="#478575" stroke="#478575" points="81.95,-99.16 79.5,-92.16 77.05,-99.16 81.95,-99.16"/> </g> <g class="node">
+<title>
+F
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M140.5,-36C140.5,-36 18.5,-36 18.5,-36 12.5,-36 6.5,-30 6.5,-24 6.5,-24 6.5,-12 6.5,-12 6.5,-6 12.5,0 18.5,0 18.5,0 140.5,0 140.5,0 146.5,0 152.5,-6 152.5,-12 152.5,-12 152.5,-24 152.5,-24 152.5,-30 146.5,-36 140.5,-36"/> <text text-anchor="middle" x="79.5" y="-14.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">Policy 输出下一组目标</text> </g> <g class="edge">
+<title>
+E-&gt;F
+</title>
+<path fill="none" stroke="#478575" d="M79.5,-55.91C79.5,-51.88 79.5,-47.49 79.5,-43.21"/> <polygon fill="#478575" stroke="#478575" points="81.95,-43.16 79.5,-36.16 77.05,-43.16 81.95,-43.16"/> </g> </g>
+</svg>
+</figure>
+<p>即使模型推理只有 20 Hz、30 Hz 或者 50 Hz，也不代表物理引擎只能使用同样的频率。</p>
+<p>如果是自己在 Python 中实现 PD 控制，还需要关注 PD 力矩是否在每个物理步重新计算。将外部计算的力矩保持多个物理步，与保持目标位置并让内置执行器每步重新计算，有明显区别。</p>
+<h3 id="方法二检查-k_d-与等效惯量">方法二，检查 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>K</mi><mi>d</mi></msub><annotation encoding="application/x-tex">K_d</annotation></semantics></math> 与等效惯量</h3>
+<p>重点查看</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mfrac><mrow><mi>h</mi><msub><mi>K</mi><mi>d</mi></msub></mrow><msub><mi>I</mi><mrow><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi><mi mathvariant="normal">f</mi></mrow></msub></mfrac><annotation encoding="application/x-tex">
+\frac{hK_d}{I_{\mathrm{eff}}}
+</annotation></semantics></math></p>
+<p>对于轻量化末端关节，等效惯量可能很小。</p>
+<p>相同的 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>K</mi><mi>d</mi></msub><annotation encoding="application/x-tex">K_d</annotation></semantics></math> 在大臂关节上没有问题，在手腕、夹爪或者手指关节上可能严重振荡。</p>
+<h3 id="方法三尝试-implicitfast但不要认为它能够解决所有饱和问题">方法三，尝试 implicitfast，但不要认为它能够解决所有饱和问题</h3>
+<pre class="xml"><code>&lt;option integrator=&quot;implicitfast&quot;/&gt;</code></pre>
+<p>它对于正常线性速度阻尼非常有用。</p>
+<p>但本次 4.2.0 的实验已经表明，进入力饱和区域后，依然可能出现二周期振荡。</p>
+<h3 id="方法四合理建模电机和传动系统">方法四，合理建模电机和传动系统</h3>
+<p>真实电机通常还具有：</p>
+<ul>
+<li>转子惯量。</li>
+<li>减速器传动惯量。</li>
+<li>电流控制回路。</li>
+<li>机械阻尼。</li>
+<li>力矩变化速率限制。</li>
+<li>执行器响应延迟。</li>
+</ul>
+<p>可以根据真实参数建模这些特性，例如合理配置 <code>armature</code>。</p>
+<pre class="xml"><code>&lt;joint
+    name=&quot;joint1&quot;
+    armature=&quot;0.01&quot;
+    damping=&quot;0.1&quot;
+/&gt;</code></pre>
+<p>这里的参数仅用于说明配置方式。用于 Sim-to-Real 时，应通过电机、减速器参数或系统辨识确定，避免单纯为了仿真不抖而任意增加惯量。</p>
+<h3 id="方法五改进非线性隐式求解">方法五，改进非线性隐式求解</h3>
+<p>如果你是在研究 MuJoCo 引擎本身，还可以考虑直接求解包含饱和函数的隐式方程。</p>
+<p>例如纯阻尼系统</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>=</mo><msub><mi>v</mi><mi>t</mi></msub><mo>+</mo><mfrac><mi>h</mi><mi>m</mi></mfrac><mrow><mi mathvariant="normal">clip</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mi>b</mi><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>,</mo><mi>−</mi><msub><mi>F</mi><mi mathvariant="normal">max</mi></msub><mo>,</mo><msub><mi>F</mi><mi mathvariant="normal">max</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">
+v_{t+1}
+=
+v_t+
+\frac hm
+\operatorname{clip}(-bv_{t+1},-F_{\max},F_{\max})
+</annotation></semantics></math></p>
+<p>这里直接根据下一时刻的速度判断是否进入饱和状态。</p>
+<p>对前面的例子</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>v</mi><mi>t</mi></msub><mo>=</mo><mn>0.05</mn><mo>,</mo><mspace width="1.0em"></mspace><mi>h</mi><mo>=</mo><mn>0.01</mn><mo>,</mo><mspace width="1.0em"></mspace><mi>b</mi><mo>=</mo><mn>300</mn></mrow><annotation encoding="application/x-tex">
+v_t=0.05,\quad h=0.01,\quad b=300
+</annotation></semantics></math></p>
+<p>假设下一步已经回到线性区域，那么</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>=</mo><mfrac><mn>0.05</mn><mrow><mn>1</mn><mo>+</mo><mn>3</mn></mrow></mfrac><mo>=</mo><mn>0.0125</mn></mrow><annotation encoding="application/x-tex">
+v_{t+1}=\frac{0.05}{1+3}=0.0125
+</annotation></semantics></math></p>
+<p>检查此时输出力</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>F</mi><mo>=</mo><mi>−</mi><mn>300</mn><mo>×</mo><mn>0.0125</mn><mo>=</mo><mi>−</mi><mn>3.75</mn></mrow><annotation encoding="application/x-tex">
+F=-300\times0.0125=-3.75
+</annotation></semantics></math></p>
+<p>它确实位于合法范围之内。</p>
+<p>因此这个解是自洽的。</p>
+<p>对比一下三种方法。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th>方法</th>
+<th style="text-align: right;">下一时刻速度</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>当前饱和力直接更新</td>
+<td style="text-align: right;">-0.05</td>
+</tr>
+<tr>
+<td>保留未饱和阻尼导数的线性化</td>
+<td style="text-align: right;">0.025</td>
+</tr>
+<tr>
+<td>完整求解纯阻尼非线性隐式方程</td>
+<td style="text-align: right;">0.0125</td>
+</tr>
+</tbody>
+</table></div>
+<p>这充分说明，单次局部线性化可能错过时间步内部发生的饱和状态变化。</p>
+<p>完整非线性隐式求解是一种值得研究的改进方向，当然也意味着更复杂的求解过程和计算成本。</p>
+<hr />
+<h1 id="s18">十八、以后遇到机器人抖动，应该如何定位</h1>
+<p>假设我们在 不同的 MuJoCo 机器人环境里发现抖动，我会先观察以下数据。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th>MuJoCo 字段</th>
+<th>重点检查</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>data.qpos</code></td>
+<td>位置是否在两个值间反复切换</td>
+</tr>
+<tr>
+<td><code>data.qvel</code></td>
+<td>速度是否持续正负交替</td>
+</tr>
+<tr>
+<td><code>data.qacc</code></td>
+<td>加速度是否出现异常尖峰</td>
+</tr>
+<tr>
+<td><code>data.ctrl</code></td>
+<td>控制输入自身是否在振荡</td>
+</tr>
+<tr>
+<td><code>data.actuator_force</code></td>
+<td>输出是否不断触及上下限</td>
+</tr>
+<tr>
+<td><code>data.qfrc_actuator</code></td>
+<td>最终关节驱动力大小</td>
+</tr>
+<tr>
+<td><code>data.qfrc_constraint</code></td>
+<td>是否由接触约束引起</td>
+</tr>
+<tr>
+<td><code>data.efc_R</code></td>
+<td>约束正则化强度</td>
+</tr>
+<tr>
+<td><code>data.efc_vel</code></td>
+<td>是否存在接触相对滑动</td>
+</tr>
+<tr>
+<td><code>data.efc_aref</code></td>
+<td>约束希望产生的加速度</td>
+</tr>
+<tr>
+<td><code>data.efc_force</code></td>
+<td>求解器计算出的约束力</td>
+</tr>
+<tr>
+<td><code>data.ncon</code></td>
+<td>接触数量是否不断变化</td>
+</tr>
+<tr>
+<td><code>data.solver_niter</code></td>
+<td>求解器实际迭代情况</td>
+</tr>
+</tbody>
+</table></div>
+<p>具体排查流程如下。</p>
+<figure class="flow">
+<svg width="655pt" height="351pt" viewBox="0.00 0.00 654.50 351.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g class="graph" transform="scale(1 1) rotate(0) translate(4 347)">
+<title>
+G
+</title>
+<g class="node">
+<title>
+A
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M401.5,-343C401.5,-343 281.5,-343 281.5,-343 275.5,-343 269.5,-337 269.5,-331 269.5,-331 269.5,-319 269.5,-319 269.5,-313 275.5,-307 281.5,-307 281.5,-307 401.5,-307 401.5,-307 407.5,-307 413.5,-313 413.5,-319 413.5,-319 413.5,-331 413.5,-331 413.5,-337 407.5,-343 401.5,-343"/> <text text-anchor="middle" x="341.5" y="-321.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">机器人出现抖动或滑移</text> </g> <g class="node">
+<title>
+B
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M382.5,-286C382.5,-286 300.5,-286 300.5,-286 294.5,-286 288.5,-280 288.5,-274 288.5,-274 288.5,-262 288.5,-262 288.5,-256 294.5,-250 300.5,-250 300.5,-250 382.5,-250 382.5,-250 388.5,-250 394.5,-256 394.5,-262 394.5,-262 394.5,-274 394.5,-274 394.5,-280 388.5,-286 382.5,-286"/> <text text-anchor="middle" x="341.5" y="-271.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">没有接触时</text> <text text-anchor="middle" x="341.5" y="-257.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">是否依然振荡？</text> </g> <g class="edge">
+<title>
+A-&gt;B
+</title>
+<path fill="none" stroke="#478575" d="M341.5,-306.9C341.5,-302.59 341.5,-297.89 341.5,-293.31"/> <polygon fill="#478575" stroke="#478575" points="343.95,-293.28 341.5,-286.28 339.05,-293.28 343.95,-293.28"/> </g> <g class="node">
+<title>
+C
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M324,-218C324,-218 217,-218 217,-218 211,-218 205,-212 205,-206 205,-206 205,-194 205,-194 205,-188 211,-182 217,-182 217,-182 324,-182 324,-182 330,-182 336,-188 336,-194 336,-194 336,-206 336,-206 336,-212 330,-218 324,-218"/> <text text-anchor="middle" x="270.5" y="-196.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">检查执行器与积分器</text> </g> <g class="edge">
+<title>
+B-&gt;C
+</title>
+<path fill="none" stroke="#478575" d="M322.85,-249.66C314.19,-241.61 303.8,-231.95 294.56,-223.37"/> <polygon fill="#478575" stroke="#478575" points="296.07,-221.43 289.28,-218.45 292.74,-225.01 296.07,-221.43"/> <text text-anchor="middle" x="318.5" y="-231.2" font-family="Noto Sans CJK SC" font-size="11.00">是</text> </g> <g class="node">
+<title>
+D
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M469,-218C469,-218 362,-218 362,-218 356,-218 350,-212 350,-206 350,-206 350,-194 350,-194 350,-188 356,-182 362,-182 362,-182 469,-182 469,-182 475,-182 481,-188 481,-194 481,-194 481,-206 481,-206 481,-212 475,-218 469,-218"/> <text text-anchor="middle" x="415.5" y="-196.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">检查接触和摩擦约束</text> </g> <g class="edge">
+<title>
+B-&gt;D
+</title>
+<path fill="none" stroke="#478575" d="M360.94,-249.66C370.12,-241.47 381.17,-231.62 390.92,-222.92"/> <polygon fill="#478575" stroke="#478575" points="392.59,-224.71 396.19,-218.22 389.33,-221.06 392.59,-224.71"/> <text text-anchor="middle" x="390.5" y="-231.2" font-family="Noto Sans CJK SC" font-size="11.00">否</text> </g> <g class="node">
+<title>
+E
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M304,-161C304,-161 209,-161 209,-161 203,-161 197,-155 197,-149 197,-149 197,-137 197,-137 197,-131 203,-125 209,-125 209,-125 304,-125 304,-125 310,-125 316,-131 316,-137 316,-137 316,-149 316,-149 316,-155 310,-161 304,-161"/> <text text-anchor="middle" x="256.5" y="-146.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">执行器是否在</text> <text text-anchor="middle" x="256.5" y="-132.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">正负限幅间切换？</text> </g> <g class="edge">
+<title>
+C-&gt;E
+</title>
+<path fill="none" stroke="#478575" d="M266.15,-181.9C265.05,-177.59 263.85,-172.89 262.69,-168.31"/> <polygon fill="#478575" stroke="#478575" points="265,-167.46 260.9,-161.28 260.25,-168.67 265,-167.46"/> </g> <g class="node">
+<title>
+H
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M485,-161C485,-161 352,-161 352,-161 346,-161 340,-155 340,-149 340,-149 340,-137 340,-137 340,-131 346,-125 352,-125 352,-125 485,-125 485,-125 491,-125 497,-131 497,-137 497,-137 497,-149 497,-149 497,-155 491,-161 485,-161"/> <text text-anchor="middle" x="418.5" y="-139.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">摩擦力是否已接近上限？</text> </g> <g class="edge">
+<title>
+D-&gt;H
+</title>
+<path fill="none" stroke="#478575" d="M416.43,-181.9C416.67,-177.59 416.92,-172.89 417.17,-168.31"/> <polygon fill="#478575" stroke="#478575" points="419.62,-168.4 417.56,-161.28 414.73,-168.14 419.62,-168.4"/> </g> <g class="node">
+<title>
+F
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M155,-93C155,-93 12,-93 12,-93 6,-93 0,-87 0,-81 0,-81 0,-69 0,-69 0,-63 6,-57 12,-57 12,-57 155,-57 155,-57 161,-57 167,-63 167,-69 167,-69 167,-81 167,-81 167,-87 161,-93 155,-93"/> <text text-anchor="middle" x="83.5" y="-78.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">检查 timestep、Kd、惯量</text> <text text-anchor="middle" x="83.5" y="-64.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">限幅导数和隐式积分</text> </g> <g class="edge">
+<title>
+E-&gt;F
+</title>
+<path fill="none" stroke="#478575" d="M211.5,-124.83C188.07,-115.89 159.32,-104.93 135.01,-95.65"/> <polygon fill="#478575" stroke="#478575" points="135.69,-93.29 128.28,-93.08 133.94,-97.87 135.69,-93.29"/> <text text-anchor="middle" x="191.5" y="-106.2" font-family="Noto Sans CJK SC" font-size="11.00">是</text> </g> <g class="node">
+<title>
+G
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M322,-93C322,-93 191,-93 191,-93 185,-93 179,-87 179,-81 179,-81 179,-69 179,-69 179,-63 185,-57 191,-57 191,-57 322,-57 322,-57 328,-57 334,-63 334,-69 334,-69 334,-81 334,-81 334,-87 328,-93 322,-93"/> <text text-anchor="middle" x="256.5" y="-78.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">检查 PD 增益、目标跳变</text> <text text-anchor="middle" x="256.5" y="-64.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">控制频率与延迟</text> </g> <g class="edge">
+<title>
+E-&gt;G
+</title>
+<path fill="none" stroke="#478575" d="M256.5,-124.66C256.5,-117.29 256.5,-108.57 256.5,-100.55"/> <polygon fill="#478575" stroke="#478575" points="258.95,-100.45 256.5,-93.45 254.05,-100.45 258.95,-100.45"/> <text text-anchor="middle" x="262.5" y="-106.2" font-family="Noto Sans CJK SC" font-size="11.00">否</text> </g> <g class="node">
+<title>
+K
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M409,-36C409,-36 266,-36 266,-36 260,-36 254,-30 254,-24 254,-24 254,-12 254,-12 254,-6 260,0 266,0 266,0 409,0 409,0 415,0 421,-6 421,-12 421,-12 421,-24 421,-24 421,-30 415,-36 409,-36"/> <text text-anchor="middle" x="337.5" y="-14.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">减半 timestep 做对照实验</text> </g> <g class="edge">
+<title>
+F-&gt;K
+</title>
+<path fill="none" stroke="#478575" d="M162.13,-56.97C190.59,-50.81 222.86,-43.82 251.89,-37.54"/> <polygon fill="#478575" stroke="#478575" points="252.48,-39.92 258.81,-36.04 251.45,-35.13 252.48,-39.92"/> </g> <g class="edge">
+<title>
+G-&gt;K
+</title>
+<path fill="none" stroke="#478575" d="M281.68,-56.9C289.46,-51.62 298.11,-45.75 306.24,-40.23"/> <polygon fill="#478575" stroke="#478575" points="307.92,-42.05 312.33,-36.09 305.16,-38 307.92,-42.05"/> </g> <g class="node">
+<title>
+I
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M478.5,-93C478.5,-93 358.5,-93 358.5,-93 352.5,-93 346.5,-87 346.5,-81 346.5,-81 346.5,-69 346.5,-69 346.5,-63 352.5,-57 358.5,-57 358.5,-57 478.5,-57 478.5,-57 484.5,-57 490.5,-63 490.5,-69 490.5,-69 490.5,-81 490.5,-81 490.5,-87 484.5,-93 478.5,-93"/> <text text-anchor="middle" x="418.5" y="-78.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">检查夹持力、摩擦系数</text> <text text-anchor="middle" x="418.5" y="-64.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">姿态与力矩平衡</text> </g> <g class="edge">
+<title>
+H-&gt;I
+</title>
+<path fill="none" stroke="#478575" d="M418.5,-124.66C418.5,-117.29 418.5,-108.57 418.5,-100.55"/> <polygon fill="#478575" stroke="#478575" points="420.95,-100.45 418.5,-93.45 416.05,-100.45 420.95,-100.45"/> <text text-anchor="middle" x="424.5" y="-106.2" font-family="Noto Sans CJK SC" font-size="11.00">是</text> </g> <g class="node">
+<title>
+J
+</title>
+<path fill="#edf6ef" stroke="#84ac9e" d="M634.5,-93C634.5,-93 514.5,-93 514.5,-93 508.5,-93 502.5,-87 502.5,-81 502.5,-81 502.5,-69 502.5,-69 502.5,-63 508.5,-57 514.5,-57 514.5,-57 634.5,-57 634.5,-57 640.5,-57 646.5,-63 646.5,-69 646.5,-69 646.5,-81 646.5,-81 646.5,-87 640.5,-93 634.5,-93"/> <text text-anchor="middle" x="574.5" y="-78.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">检查 efc_R、impratio</text> <text text-anchor="middle" x="574.5" y="-64.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#123e37">solimp 和 NoSlip</text> </g> <g class="edge">
+<title>
+H-&gt;J
+</title>
+<path fill="none" stroke="#478575" d="M459.08,-124.83C480.02,-115.97 505.69,-105.11 527.49,-95.89"/> <polygon fill="#478575" stroke="#478575" points="528.63,-98.07 534.12,-93.08 526.72,-93.55 528.63,-98.07"/> <text text-anchor="middle" x="515.5" y="-106.2" font-family="Noto Sans CJK SC" font-size="11.00">否</text> </g> <g class="edge">
+<title>
+I-&gt;K
+</title>
+<path fill="none" stroke="#478575" d="M393.32,-56.9C385.54,-51.62 376.89,-45.75 368.76,-40.23"/> <polygon fill="#478575" stroke="#478575" points="369.84,-38 362.67,-36.09 367.08,-42.05 369.84,-38"/> </g> <g class="edge">
+<title>
+J-&gt;K
+</title>
+<path fill="none" stroke="#478575" d="M502.43,-57.27C475.69,-51.07 445.2,-43.99 417.77,-37.63"/> <polygon fill="#478575" stroke="#478575" points="418.24,-35.22 410.87,-36.03 417.13,-40 418.24,-35.22"/> </g> </g>
+</svg>
+</figure>
+<p>有一个很有用的判断经验。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th>观察结果</th>
+<th>优先怀疑</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>增加 solver iterations 后明显改善</td>
+<td>求解器收敛问题</td>
+</tr>
+<tr>
+<td>调高 impratio 后慢滑近似同比例减少</td>
+<td>摩擦正则化问题</td>
+</tr>
+<tr>
+<td>timestep 减半后力矩交替消失</td>
+<td>数值积分或离散控制稳定性问题</td>
+</tr>
+<tr>
+<td>关节始终在最大正负力矩间跳变</td>
+<td>饱和二周期振荡</td>
+</tr>
+<tr>
+<td>接触数量在 0 和多个点间切换</td>
+<td>接触几何和碰撞检测问题</td>
+</tr>
+<tr>
+<td>改变夹紧力后不再滑落</td>
+<td>摩擦能力、接触分布或约束参数问题</td>
+</tr>
+<tr>
+<td>没有任何接触时依然抖动</td>
+<td>执行器、控制器或积分器问题</td>
+</tr>
+</tbody>
+</table></div>
+<p>这些是诊断线索，需要通过控制变量实验确认。</p>
+<hr />
+<h1 id="s19">十九、复现实验与验证范围</h1>
+<p>原对话使用 Python 3.12 和 uv，分别在 MuJoCo 3.3.7 与 4.2.0 下运行最小物理实验并执行数值断言。以下是原对话记录的验证结果。</p>
+<div class="wide"><table>
+<thead>
+<tr>
+<th>检查项目</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Ruff 格式检查</td>
+<td>通过</td>
+</tr>
+<tr>
+<td>Ruff 代码检查</td>
+<td>通过</td>
+</tr>
+<tr>
+<td>MuJoCo 3.3.7 摩擦慢滑实验</td>
+<td>通过</td>
+</tr>
+<tr>
+<td>MuJoCo 4.2.0 摩擦慢滑实验</td>
+<td>通过</td>
+</tr>
+<tr>
+<td>不同 impratio 下的理论值与实测值比较</td>
+<td>通过</td>
+</tr>
+<tr>
+<td>大步长执行器饱和振荡复现</td>
+<td>通过</td>
+</tr>
+<tr>
+<td>小步长振荡消失验证</td>
+<td>通过</td>
+</tr>
+<tr>
+<td>不同版本隐式积分行为比较</td>
+<td>通过</td>
+</tr>
+</tbody>
+</table></div>
+<p>这些都是最小物理模型的实际仿真结果，尚未在具体机器人或完整任务中验证，也没有修改任何机器人控制配置。</p>
+<hr />
+<h1 id="s20">二十、最后，记住这四个公式就够了</h1>
+<p>初次接触这些内容，不需要把所有数学推导都记下来。先建立以下四个直觉。</p>
+<h3 id="机器人动力学">① 机器人动力学</h3>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>M</mi><mover><mi>v</mi><mo accent="true">̇</mo></mover><mo>+</mo><mi>c</mi><mo>=</mo><mi>τ</mi><mo>+</mo><msup><mi>J</mi><mi>T</mi></msup><mi>f</mi></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+M\dot v+c=\tau+J^Tf
+}
+</annotation></semantics></math></p>
+<p>电机力、接触力和机器人自身惯性共同决定运动。</p>
+<h3 id="软约束-1">② 软约束</h3>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><mi>a</mi><mo>−</mo><msub><mi>a</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">f</mi></mrow></msub><mo>=</mo><mi>−</mi><mi>R</mi><mi>f</mi></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+a-a_{\mathrm{ref}}=-Rf
+}
+</annotation></semantics></math></p>
+<p>在未触及约束边界的情况下，正则化使实际约束加速度允许偏离期望值。</p>
+<h3 id="摩擦慢滑">③ 摩擦慢滑</h3>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msub><mi>v</mi><mrow><mi mathvariant="normal">s</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">d</mi><mi mathvariant="normal">y</mi></mrow></msub><mo>=</mo><mfrac><mrow><mi>R</mi><mi>F</mi></mrow><mi>b</mi></mfrac></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+v_{\mathrm{steady}}=\frac{RF}{b}
+}
+</annotation></semantics></math></p>
+<p>在简化摩擦模型中，非零正则化可以导致物体即使受力平衡也持续慢滑。</p>
+<h3 id="隐式积分-1">④ 隐式积分</h3>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><menclose notation="box"><mrow><msub><mi>v</mi><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>=</mo><msub><mi>v</mi><mi>t</mi></msub><mo>+</mo><mfrac><mrow><mi>h</mi><msub><mi>F</mi><mi>t</mi></msub></mrow><mrow><mi>m</mi><mo>−</mo><mi>h</mi><mi>D</mi></mrow></mfrac></mrow></menclose><annotation encoding="application/x-tex">
+\boxed{
+v_{t+1}=v_t+\frac{hF_t}{m-hD}
+}
+</annotation></semantics></math></p>
+<p>当执行器饱和导致导数 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">D=0</annotation></semantics></math> 时，原本依赖速度导数的数值稳定机制可能失效，时间步过大就容易产生来回振荡。</p>
+<hr />
+<p><strong>我认为你提到的两个问题，恰好对应物理仿真中两个非常核心的研究方向。</strong></p>
+<p>第一个是 <strong>Contact Modeling（接触建模）</strong>，关注如何让数学模型更准确地描述真实世界的接触与摩擦。</p>
+<p>第二个是 <strong>Numerical Integration（数值积分）</strong>，关注如何让计算机在有限的时间步长下稳定、准确地推进物理状态。</p>
+<p>它们对于机器人强化学习和 Sim-to-Real 尤其重要。因为策略有可能学会利用这些仿真误差，而真实机器人并不存在完全相同的数值行为。理解这两个问题，能够帮助我们判断一个机器人任务究竟是控制策略存在问题、接触模型存在偏差，还是仿真器本身的数值计算产生了异常。</p>
+<footer><a href="index.html">返回本质</a><a href="#top">回到顶部</a></footer></article></main>
+<script>const menu=document.querySelector('details');if(innerWidth<900)menu.open=false;menu.querySelector('nav').onclick=()=>{if(innerWidth<900)menu.open=false}</script></body></html>
